@@ -310,7 +310,6 @@ async function planPullRequestWrites(
   pullRequests: AsyncIterable<PullRequest>,
   staleCutoff: number,
   closeCutoff: number,
-  limit: number,
 ) {
   type Write = {
     pullRequest: PullRequest;
@@ -324,11 +323,11 @@ async function planPullRequestWrites(
     if (seen.has(pullRequest.number)) continue;
     seen.add(pullRequest.number);
     const plan = planPullRequestAction(pullRequest, staleCutoff, closeCutoff);
-    if (plan === "close" && closes.length < limit) {
+    if (plan === "close") {
       closes.push({ pullRequest, plan });
-    } else if (plan === "clear stale" && clears.length < limit) {
+    } else if (plan === "clear stale") {
       clears.push({ pullRequest, plan });
-    } else if (plan === "mark stale" && marks.length < limit) {
+    } else if (plan === "mark stale") {
       marks.push({ pullRequest, plan });
     }
   }
@@ -357,7 +356,6 @@ async function processStalePullRequests(
     readOpenPullRequests(octokit, headers, repo, params.stalePullRequestLabel),
     staleCutoff,
     closeCutoff,
-    params.pullRequestOperationsPerRun,
   );
   for (const { pullRequest, plan } of writes) {
     const action =

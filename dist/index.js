@@ -30736,7 +30736,7 @@ function planPullRequestAction(pullRequest, staleCutoff, closeCutoff) {
         ? "close"
         : "skip";
 }
-async function planPullRequestWrites(pullRequests, staleCutoff, closeCutoff, limit) {
+async function planPullRequestWrites(pullRequests, staleCutoff, closeCutoff) {
     const closes = [];
     const clears = [];
     const marks = [];
@@ -30746,13 +30746,13 @@ async function planPullRequestWrites(pullRequests, staleCutoff, closeCutoff, lim
             continue;
         seen.add(pullRequest.number);
         const plan = planPullRequestAction(pullRequest, staleCutoff, closeCutoff);
-        if (plan === "close" && closes.length < limit) {
+        if (plan === "close") {
             closes.push({ pullRequest, plan });
         }
-        else if (plan === "clear stale" && clears.length < limit) {
+        else if (plan === "clear stale") {
             clears.push({ pullRequest, plan });
         }
-        else if (plan === "mark stale" && marks.length < limit) {
+        else if (plan === "mark stale") {
             marks.push({ pullRequest, plan });
         }
     }
@@ -30764,7 +30764,7 @@ async function processStalePullRequests(octokit, headers, repo, staleCutoff, clo
         return;
     }
     let mutatedPullRequests = 0;
-    const writes = await planPullRequestWrites((0, readPullRequests_1.readOpenPullRequests)(octokit, headers, repo, params.stalePullRequestLabel), staleCutoff, closeCutoff, params.pullRequestOperationsPerRun);
+    const writes = await planPullRequestWrites((0, readPullRequests_1.readOpenPullRequests)(octokit, headers, repo, params.stalePullRequestLabel), staleCutoff, closeCutoff);
     for (const { pullRequest, plan } of writes) {
         const action = plan === "close"
             ? "closing"

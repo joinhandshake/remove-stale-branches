@@ -823,7 +823,13 @@ describe("removeStaleBranches", () => {
     expect(request).not.toHaveBeenCalled();
   });
 
-  test("closes an expired PR before marking an older PR stale", async () => {
+  test.each([
+    { firstCloseSkipped: false, closedPullRequest: 42 },
+    { firstCloseSkipped: true, closedPullRequest: 43 },
+  ])("closes an expired PR before marking an older PR stale (first close skipped: $firstCloseSkipped)", async ({
+    firstCloseSkipped,
+    closedPullRequest,
+  }) => {
     const labelTime = subDays(new Date(), 15).getTime();
     mockedReadBranches.mockImplementation(async function* () {});
     mockedReadOpenPullRequests.mockImplementation(async function* () {
@@ -835,15 +841,19 @@ describe("removeStaleBranches", () => {
         hasStaleLabel: false,
         staleLabelAppliedAt: null,
       };
-      yield {
-        ...prDefaults,
-        number: 42,
-        updatedAt: labelTime,
-        baseRefName: "main",
-        hasStaleLabel: true,
-        staleLabelAppliedAt: labelTime,
-      };
+      for (const number of [42, 43]) {
+        yield {
+          ...prDefaults,
+          number,
+          updatedAt: labelTime,
+          baseRefName: "main",
+          hasStaleLabel: true,
+          staleLabelAppliedAt: labelTime,
+        };
+      }
     });
+    if (firstCloseSkipped)
+      mockedReadOpenPullRequest.mockResolvedValueOnce(null);
     const request = jest.fn(async () => ({ data: {} }));
     await removeStaleBranches({ request } as unknown as Octokit, {
       ...params(),
@@ -853,7 +863,38 @@ describe("removeStaleBranches", () => {
     expect(request).toHaveBeenCalledTimes(1);
     expect(request).toHaveBeenCalledWith(
       "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
-      expect.objectContaining({ pull_number: 42 }),
+      expect.objectContaining({ pull_number: closedPullRequest }),
+    );
+    expect(mockedReadOpenPullRequest).toHaveBeenCalledTimes(
+      firstCloseSkipped ? 2 : 1,
+    );
+  });
+
+  test("does not count a skipped label change toward the PR limit", async () => {
+    mockedReadBranches.mockImplementation(async function* () {});
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      for (const number of [42, 43]) {
+        yield {
+          ...prDefaults,
+          number,
+          updatedAt: subDays(new Date(), 80).getTime(),
+          baseRefName: "main",
+          hasStaleLabel: false,
+          staleLabelAppliedAt: null,
+        };
+      }
+    });
+    mockedReadOpenPullRequest.mockResolvedValueOnce(null);
+    const request = jest.fn(async () => ({ data: {} }));
+    await removeStaleBranches({ request } as unknown as Octokit, {
+      ...params(),
+      closeStalePullRequests: true,
+      pullRequestOperationsPerRun: 1,
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith(
+      "POST /repos/{owner}/{repo}/issues/{issue_number}/labels",
+      expect.objectContaining({ issue_number: 43 }),
     );
   });
 
