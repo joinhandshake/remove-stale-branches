@@ -166,6 +166,95 @@ type Repository = {
   refs: RefConnection;
 };
 
+const BRANCH_DELETE_CHECK = `query (
+  $repo: String!, $owner: String!, $ref: String!, $name: String!,
+  $organization: String!, $checkOrganization: Boolean!
+) {
+  repository(name: $repo, owner: $owner) {
+    defaultBranchRef { name }
+    pullRequests(first: 1, states: OPEN, baseRefName: $name) { totalCount }
+    ref(qualifiedName: $ref) {
+      refUpdateRule { allowsDeletions }
+      rules(first: 100) {
+        nodes { type }
+        pageInfo { hasNextPage }
+      }
+      associatedPullRequests(first: 1, states: OPEN) { totalCount }
+      target {
+        oid
+        ... on Commit {
+          author {
+            user {
+              login
+              organization(login: $organization) @include(if: $checkOrganization) { id }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+
+export async function canDeleteBranch(
+  octokit: Octokit,
+  headers: Record<string, string>,
+  repo: Repo,
+  branch: { name: string; oid: string },
+  options: {
+    exemptProtectedBranches: boolean;
+    ignoreUnknownAuthors: boolean;
+    protectedAuthorsRegex: RegExp | null;
+    protectedOrganizationName?: string;
+  },
+): Promise<boolean> {
+  const { repository } = await octokit.graphql<{
+    repository: {
+      defaultBranchRef: { name: string } | null;
+      pullRequests: { totalCount: number };
+      ref: {
+        refUpdateRule: { allowsDeletions: boolean } | null;
+        rules: {
+          nodes: { type: string }[];
+          pageInfo: { hasNextPage: boolean };
+        };
+        associatedPullRequests: { totalCount: number };
+        target: { oid: string; author?: { user: User | null } | null };
+      } | null;
+    };
+  }>(BRANCH_DELETE_CHECK, {
+    ...repo,
+    headers,
+    name: branch.name,
+    ref: `refs/heads/${branch.name}`,
+    organization: options.protectedOrganizationName ?? "",
+    checkOrganization: Boolean(options.protectedOrganizationName),
+  });
+  const { defaultBranchRef, pullRequests, ref } = repository;
+  if (
+    !defaultBranchRef ||
+    defaultBranchRef.name === branch.name ||
+    !ref ||
+    ref.target.oid !== branch.oid ||
+    pullRequests.totalCount !== 0 ||
+    ref.associatedPullRequests.totalCount !== 0 ||
+    (ref.refUpdateRule &&
+      (options.exemptProtectedBranches ||
+        !ref.refUpdateRule.allowsDeletions)) ||
+    ref.rules.pageInfo.hasNextPage ||
+    ref.rules.nodes.some(
+      ({ type }) => type === "DELETION" || type === "LOCK_BRANCH",
+    )
+  ) {
+    return false;
+  }
+  const author = ref.target.author?.user;
+  return (
+    Boolean(author?.login || options.ignoreUnknownAuthors) &&
+    !author?.organization &&
+    !(author?.login && options.protectedAuthorsRegex?.test(author.login))
+  );
+}
+
 export async function* readBranches(
   octokit: Octokit,
   headers: { [key: string]: string },

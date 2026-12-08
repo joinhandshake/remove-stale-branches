@@ -24,6 +24,8 @@ export type PullRequest = {
   baseRefName: string;
   hasStaleLabel: boolean;
   staleLabelAppliedAt: number | null;
+  headBranch: { name: string; oid: string } | null;
+  isInMergeQueue: boolean;
 };
 
 export type Params = {

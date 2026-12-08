@@ -114,7 +114,7 @@ export class TaggedCommitComments {
     });
   }
 
-  async deleteBranch(branch: Branch) {
+  async deleteBranch(branch: Pick<Branch, "prefix" | "branchName">) {
     const ref = branch.prefix.replace(/^refs\//, "") + branch.branchName;
     return this.octokit.request("DELETE /repos/{owner}/{repo}/git/refs/{ref}", {
       headers: this.headers,

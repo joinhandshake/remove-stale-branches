@@ -132,13 +132,14 @@ inputs:
       Whether to close associated open pull requests before deleting a stale
       branch. Requires pull-requests: write permission. When closing a PR
       fails, the branch is left intact for a later retry.
+      When stale PR cleanup is enabled, it handles branches with open PRs instead.
     default: "false"
     required: false
   close-stale-pull-requests:
     description: >
-      Whether to mark inactive open PRs stale, then close them on a later run.
-      PR activity is evaluated across every base branch. Requires issues: write
-      and pull-requests: write permission.
+      Mark inactive open PRs stale. After at least 14 more days without activity,
+      close the PR and delete its source branch if safe. Applies to every base
+      branch. Requires issues: write, pull-requests: write, and contents: write.
     default: "false"
     required: false
   days-before-pull-request-stale:

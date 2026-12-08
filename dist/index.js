@@ -30167,6 +30167,7 @@ run();
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.canDeleteBranch = canDeleteBranch;
 exports.readBranches = readBranches;
 const GRAPHQL_QUERY = `query ($repo: String!, $owner: String!, $after: String) {
   repository(name: $repo, owner: $owner) {
@@ -30259,6 +30260,62 @@ const GRAPHQL_QUERY_WITH_ORG = `query ($repo: String!, $owner: String!, $organiz
     }
   }
 }`;
+const BRANCH_DELETE_CHECK = `query (
+  $repo: String!, $owner: String!, $ref: String!, $name: String!,
+  $organization: String!, $checkOrganization: Boolean!
+) {
+  repository(name: $repo, owner: $owner) {
+    defaultBranchRef { name }
+    pullRequests(first: 1, states: OPEN, baseRefName: $name) { totalCount }
+    ref(qualifiedName: $ref) {
+      refUpdateRule { allowsDeletions }
+      rules(first: 100) {
+        nodes { type }
+        pageInfo { hasNextPage }
+      }
+      associatedPullRequests(first: 1, states: OPEN) { totalCount }
+      target {
+        oid
+        ... on Commit {
+          author {
+            user {
+              login
+              organization(login: $organization) @include(if: $checkOrganization) { id }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+async function canDeleteBranch(octokit, headers, repo, branch, options) {
+    const { repository } = await octokit.graphql(BRANCH_DELETE_CHECK, {
+        ...repo,
+        headers,
+        name: branch.name,
+        ref: `refs/heads/${branch.name}`,
+        organization: options.protectedOrganizationName ?? "",
+        checkOrganization: Boolean(options.protectedOrganizationName),
+    });
+    const { defaultBranchRef, pullRequests, ref } = repository;
+    if (!defaultBranchRef ||
+        defaultBranchRef.name === branch.name ||
+        !ref ||
+        ref.target.oid !== branch.oid ||
+        pullRequests.totalCount !== 0 ||
+        ref.associatedPullRequests.totalCount !== 0 ||
+        (ref.refUpdateRule &&
+            (options.exemptProtectedBranches ||
+                !ref.refUpdateRule.allowsDeletions)) ||
+        ref.rules.pageInfo.hasNextPage ||
+        ref.rules.nodes.some(({ type }) => type === "DELETION" || type === "LOCK_BRANCH")) {
+        return false;
+    }
+    const author = ref.target.author?.user;
+    return (Boolean(author?.login || options.ignoreUnknownAuthors) &&
+        !author?.organization &&
+        !(author?.login && options.protectedAuthorsRegex?.test(author.login)));
+}
 async function* readBranches(octokit, headers, repo, organization) {
     let pagination = {
         hasNextPage: true,
@@ -30312,6 +30369,33 @@ async function* readBranches(octokit, headers, repo, organization) {
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.readOpenPullRequests = readOpenPullRequests;
+exports.readOpenPullRequest = readOpenPullRequest;
+const PULL_REQUEST_FIELDS = `
+  number
+  state
+  updatedAt
+  baseRefName
+  headRefName
+  headRefOid
+  isCrossRepository
+  isInMergeQueue
+  labels(first: 100) {
+    totalCount
+    nodes {
+      name
+    }
+  }
+  timelineItems(last: 100, itemTypes: [LABELED_EVENT]) {
+    nodes {
+      ... on LabeledEvent {
+        createdAt
+        label {
+          name
+        }
+      }
+    }
+  }
+`;
 const GRAPHQL_QUERY = `query ($repo: String!, $owner: String!, $after: String) {
   repository(name: $repo, owner: $owner) {
     pullRequests(
@@ -30321,30 +30405,19 @@ const GRAPHQL_QUERY = `query ($repo: String!, $owner: String!, $after: String) {
       orderBy: { field: UPDATED_AT, direction: ASC },
     ) {
       nodes {
-        number
-        updatedAt
-        baseRefName
-        labels(first: 100) {
-          totalCount
-          nodes {
-            name
-          }
-        }
-        timelineItems(last: 100, itemTypes: [LABELED_EVENT]) {
-          nodes {
-            ... on LabeledEvent {
-              createdAt
-              label {
-                name
-              }
-            }
-          }
-        }
+        ${PULL_REQUEST_FIELDS}
       }
       pageInfo {
         hasNextPage
         endCursor
       }
+    }
+  }
+}`;
+const GRAPHQL_SINGLE_PULL_REQUEST = `query ($repo: String!, $owner: String!, $number: Int!) {
+  repository(name: $repo, owner: $owner) {
+    pullRequest(number: $number) {
+      ${PULL_REQUEST_FIELDS}
     }
   }
 }`;
@@ -30359,23 +30432,37 @@ async function* readOpenPullRequests(octokit, headers, repo, staleLabel) {
         const pullRequests = result.repository.pullRequests;
         const { nodes, pageInfo } = pullRequests;
         for (const pullRequest of nodes) {
-            const labels = pullRequest.labels.nodes.map(({ name }) => name);
-            const hasStaleLabel = labels.includes(staleLabel) ||
-                (pullRequest.labels.totalCount > labels.length &&
-                    (await hasPullRequestLabel(octokit, headers, repo, pullRequest.number, staleLabel)));
-            yield {
-                number: pullRequest.number,
-                updatedAt: Date.parse(pullRequest.updatedAt),
-                baseRefName: pullRequest.baseRefName,
-                hasStaleLabel,
-                staleLabelAppliedAt: findLatestLabelEvent(pullRequest.timelineItems.nodes, staleLabel),
-            };
+            yield await toPullRequest(octokit, headers, repo, pullRequest, staleLabel);
         }
         if (!pageInfo.hasNextPage) {
             return;
         }
         after = pageInfo.endCursor;
     }
+}
+async function readOpenPullRequest(octokit, headers, repo, number, staleLabel) {
+    const { repository } = await octokit.graphql(GRAPHQL_SINGLE_PULL_REQUEST, { ...repo, number, headers });
+    const pullRequest = repository.pullRequest;
+    return pullRequest?.state === "OPEN"
+        ? toPullRequest(octokit, headers, repo, pullRequest, staleLabel)
+        : null;
+}
+async function toPullRequest(octokit, headers, repo, pullRequest, staleLabel) {
+    const labels = pullRequest.labels.nodes.map(({ name }) => name);
+    const hasStaleLabel = labels.includes(staleLabel) ||
+        (pullRequest.labels.totalCount > labels.length &&
+            (await hasPullRequestLabel(octokit, headers, repo, pullRequest.number, staleLabel)));
+    return {
+        number: pullRequest.number,
+        updatedAt: Date.parse(pullRequest.updatedAt),
+        baseRefName: pullRequest.baseRefName,
+        hasStaleLabel,
+        staleLabelAppliedAt: findLatestLabelEvent(pullRequest.timelineItems.nodes, staleLabel),
+        headBranch: pullRequest.isCrossRepository
+            ? null
+            : { name: pullRequest.headRefName, oid: pullRequest.headRefOid },
+        isInMergeQueue: pullRequest.isInMergeQueue,
+    };
 }
 async function hasPullRequestLabel(octokit, headers, repo, pullNumber, label) {
     for (let page = 1;; page++) {
@@ -30483,9 +30570,12 @@ async function waitAfterWriteOperation(params) {
     console.log(`-> waiting ${params.operationDelayMs}ms before the next write operation`);
     await sleep(params.operationDelayMs);
 }
-async function runWriteOperation(params, operation) {
+async function runWriteOperation(params, operation, canWrite) {
     let retries = 0;
     while (true) {
+        if (canWrite && !(await canWrite())) {
+            return;
+        }
         try {
             const result = await operation();
             await waitAfterWriteOperation(params);
@@ -30503,11 +30593,11 @@ async function runWriteOperation(params, operation) {
         }
     }
 }
-async function processBranch(plan, branch, commitComments, params) {
+async function processBranch(plan, branch, commitComments, params, canRemove) {
     console.log(`-> branch was last updated by ${branch.author?.username || branch.author?.email || "(unknown user)"} on ${(0, formatISO_1.formatISO)(branch.date)}`);
     if (plan.action === "skip") {
         console.log(plan.reason);
-        return;
+        return false;
     }
     if (plan.action === "mark stale") {
         let author = "";
@@ -30524,19 +30614,20 @@ async function processBranch(plan, branch, commitComments, params) {
         console.log(`-> marking branch as stale (notifying: ${author})`);
         if (params.isDryRun) {
             console.log("-> (doing nothing because of dry run flag)");
-            return;
+            return true;
         }
         const commentTag = `stale:${branch.branchName}`;
-        return await runWriteOperation(params, () => commitComments.addCommitComments({
+        await runWriteOperation(params, () => commitComments.addCommitComments({
             commentTag,
             commitSHA: branch.commitId,
             commentBody: commitComments_1.TaggedCommitComments.formatCommentMessage(params.staleCommentMessage, branch, params, params.repo, author),
         }));
+        return true;
     }
     console.log(`-> branch was marked stale on ${(0, formatISO_1.formatISO)(plan.lastCommentTime)}`);
     if (plan.action === "keep stale") {
         console.log(`-> branch will be removed on ${(0, formatISO_1.formatISO)(plan.cutoffTime)}`);
-        return;
+        return false;
     }
     if (plan.action === "remove") {
         console.log(`-> branch was slated for deletion on ${(0, formatISO_1.formatISO)(plan.cutoffTime)}`);
@@ -30547,18 +30638,24 @@ async function processBranch(plan, branch, commitComments, params) {
         console.log("-> removing branch");
         if (params.isDryRun) {
             console.log("-> (doing nothing because of dry run flag)");
-            return;
+            return !canRemove || (await canRemove());
         }
         if (params.closeOpenPrsBeforeBranchDelete) {
             for (const pullNumber of branch.openPullRequestNumbers) {
                 await runWriteOperation(params, () => commitComments.closePullRequest(pullNumber));
             }
         }
-        await runWriteOperation(params, () => commitComments.deleteBranch(branch));
+        const deleted = await runWriteOperation(params, () => commitComments.deleteBranch(branch), canRemove);
+        if (!deleted) {
+            console.log("-> keeping branch because it changed or is not safe to delete");
+            return false;
+        }
         for (const comment of plan.comments) {
             await runWriteOperation(params, () => commitComments.deleteCommitComments({ commentId: comment.id }));
         }
+        return true;
     }
+    return false;
 }
 function countsTowardOperationsLimit(plan) {
     return plan.action === "mark stale" || plan.action === "remove";
@@ -30569,21 +30666,27 @@ function skip(reason) {
         reason: reason,
     };
 }
-const STALE_LABEL_UPDATE_GRACE_MS = 60_000;
 const DEFAULT_DAYS_BEFORE_PULL_REQUEST_STALE = 45;
-function planPullRequestAction(pullRequest, staleCutoff) {
+const PULL_REQUEST_CLOSE_DELAY_MS = 14 * 24 * 60 * 60 * 1000;
+const STALE_LABEL_TIMESTAMP_TOLERANCE_MS = 1000;
+function planPullRequestAction(pullRequest, staleCutoff, closeCutoff) {
+    if (pullRequest.isInMergeQueue || !Number.isFinite(pullRequest.updatedAt)) {
+        return "skip";
+    }
     if (!pullRequest.hasStaleLabel) {
-        return pullRequest.updatedAt < staleCutoff ? "mark stale" : "skip";
+        return pullRequest.updatedAt <= staleCutoff ? "mark stale" : "skip";
     }
-    if (pullRequest.updatedAt < staleCutoff ||
-        (pullRequest.staleLabelAppliedAt !== null &&
-            pullRequest.updatedAt <=
-                pullRequest.staleLabelAppliedAt + STALE_LABEL_UPDATE_GRACE_MS)) {
-        return "close";
+    const labeledAt = pullRequest.staleLabelAppliedAt;
+    if (labeledAt === null ||
+        !Number.isFinite(labeledAt) ||
+        pullRequest.updatedAt > labeledAt + STALE_LABEL_TIMESTAMP_TOLERANCE_MS) {
+        return "clear stale";
     }
-    return "clear stale";
+    return Math.max(labeledAt, pullRequest.updatedAt) <= closeCutoff
+        ? "close"
+        : "skip";
 }
-async function processStalePullRequests(octokit, headers, repo, staleCutoff, commitComments, params) {
+async function processStalePullRequests(octokit, headers, repo, staleCutoff, closeCutoff, commitComments, params, filters) {
     if (params.pullRequestOperationsPerRun === 0) {
         console.log("Skipping stale pull request processing: operations limit is 0");
         return;
@@ -30595,7 +30698,7 @@ async function processStalePullRequests(octokit, headers, repo, staleCutoff, com
             continue;
         }
         seenPullRequests.add(pullRequest.number);
-        const plan = planPullRequestAction(pullRequest, staleCutoff);
+        const plan = planPullRequestAction(pullRequest, staleCutoff, closeCutoff);
         if (plan === "skip") {
             continue;
         }
@@ -30607,7 +30710,31 @@ async function processStalePullRequests(octokit, headers, repo, staleCutoff, com
         console.log(`-> ${action} PR #${pullRequest.number} targeting ${pullRequest.baseRefName}`);
         if (!params.isDryRun) {
             if (plan === "close") {
-                await runWriteOperation(params, () => commitComments.closePullRequest(pullRequest.number));
+                const headBranch = pullRequest.headBranch;
+                const closed = await runWriteOperation(params, () => commitComments.closePullRequest(pullRequest.number), async () => {
+                    const current = await (0, readPullRequests_1.readOpenPullRequest)(octokit, headers, repo, pullRequest.number, params.stalePullRequestLabel);
+                    return (current !== null &&
+                        planPullRequestAction(current, staleCutoff, closeCutoff) ===
+                            "close" &&
+                        current.headBranch?.name === headBranch?.name &&
+                        current.headBranch?.oid === headBranch?.oid);
+                });
+                if (!closed) {
+                    console.log("-> skipping closure because the PR changed during cleanup");
+                    continue;
+                }
+                if (headBranch &&
+                    (!filters.allowedBranchesRegex ||
+                        filters.allowedBranchesRegex.test(headBranch.name)) &&
+                    !filters.deniedBranchesRegex?.test(headBranch.name)) {
+                    await runWriteOperation(params, () => commitComments.deleteBranch({
+                        prefix: "refs/heads/",
+                        branchName: headBranch.name,
+                    }), () => (0, readBranches_1.canDeleteBranch)(octokit, headers, repo, headBranch, {
+                        ...params,
+                        protectedAuthorsRegex: filters.authorsRegex,
+                    }));
+                }
             }
             else if (plan === "clear stale") {
                 await runWriteOperation(params, () => commitComments.removePullRequestLabel(pullRequest.number, params.stalePullRequestLabel));
@@ -30639,8 +30766,9 @@ async function planBranchAction(now, branch, filters, commitComments, params) {
     if (!branch.author?.username && !params.ignoreUnknownAuthors) {
         return skip(`unable to determine username of author for branch ${branch.branchName}`);
     }
-    if (branch.openPullRequestNumbers.length > 0 &&
-        params.ignoreBranchesWithOpenPRs) {
+    if ((branch.openPullRequestNumbers.length > 0 ||
+        branch.hasMoreOpenPullRequests) &&
+        (params.closeStalePullRequests || params.ignoreBranchesWithOpenPRs)) {
         return skip(`branch ${branch.branchName} has open PRs`);
     }
     if (filters.authorsRegex &&
@@ -30771,8 +30899,15 @@ async function removeStaleBranches(octokit, params) {
         summary[plan.action]++;
         core.startGroup(`${icons[plan.action]} branch ${branch.branchName}`);
         try {
-            await processBranch(plan, branch, commitComments, params);
-            if (countsTowardOperationsLimit(plan)) {
+            const canRemove = params.closeStalePullRequests
+                ? () => (0, readBranches_1.canDeleteBranch)(octokit, headers, repo, { name: branch.branchName, oid: branch.commitId }, { ...params, protectedAuthorsRegex: filters.authorsRegex })
+                : undefined;
+            const mutated = await processBranch(plan, branch, commitComments, params, canRemove);
+            if (plan.action === "remove" && !mutated) {
+                summary.remove--;
+                summary.skip++;
+            }
+            if (mutated) {
                 mutatedBranches++;
             }
         }
@@ -30785,7 +30920,7 @@ async function removeStaleBranches(octokit, params) {
         }
     }
     if (pullRequestStaleCutoff !== undefined) {
-        await processStalePullRequests(octokit, headers, repo, pullRequestStaleCutoff, commitComments, params);
+        await processStalePullRequests(octokit, headers, repo, pullRequestStaleCutoff, now.getTime() - PULL_REQUEST_CLOSE_DELAY_MS, commitComments, params, filters);
     }
     const actionSummary = [
         `${summary.scanned} scanned`,
