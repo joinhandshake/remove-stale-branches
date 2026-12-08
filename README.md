@@ -41,7 +41,7 @@ You can also restrict this action to a subset of your branches using the `restri
 | `remap-authors`                 | (not set)                                                                                                                                                                                                                                           | A JSON formatted string that can remap branch authors onto the ones that will be notified. This can be useful when people are on longer leave.                                                                                                                 |
 | `ignore-branches-with-open-prs` | `false`                                                                                                                                                                                                                                             | When `ignore-branches-with-open-prs` is `true`, branches with open PRs will be ignored.                                                                                                                                                                        |
 | `close-open-prs-before-branch-delete` | `false`                                                                                                                                                                                                                                      | When `true`, close associated open PRs before deleting a stale branch. Requires `pull-requests: write`; a failed close leaves the branch intact for retry.                                                                                                  |
-| `close-stale-pull-requests` | `false` | Mark inactive open pull requests with the stale label, then close them on a later run if they remain inactive. Applies to every base branch. Requires `issues: write` and `pull-requests: write`. |
+| `close-stale-pull-requests` | `false` | Mark inactive open pull requests with the stale label. After at least 14 more days without activity, close the pull request and delete its source branch if safe. Applies to every base branch. |
 | `days-before-pull-request-stale` | `45` | Positive whole number of days without activity before an open pull request is stale. Applies when `close-stale-pull-requests` is enabled. |
 | `stale-pull-request-label` | `stale`                                                                                                                                                                                                                                                       | Existing label used to mark an inactive PR before it is closed.                                                                                                                                                                           |
 | `pull-request-operations-per-run` | `10`                                                                                                                                                                                                                                                 | Maximum number of PR labels or closures to perform per run.                                                                                                                                                                               |
@@ -126,14 +126,27 @@ Pull request read access is needed to understand if a branch is still attached t
 When `close-open-prs-before-branch-delete` is enabled, change
 `pull-requests: read` to `pull-requests: write`.
 
-When `close-stale-pull-requests` is enabled, change `pull-requests: read` to
-`pull-requests: write` and add `issues: write`. This mode inspects every open
-PR, regardless of its base branch. An inactive PR is labelled first; if it
-remains inactive and still has the configured stale label on a later run, it is
-closed. New PR activity removes that label so a future stale cycle receives a
-fresh warning.
+When `close-stale-pull-requests` is enabled, grant `contents: write`,
+`pull-requests: write`, and `issues: write`. This mode inspects every open
+PR, regardless of its base branch. The action labels PRs after 45 days of
+inactivity by default. It closes them on the first eligible run at least 14
+days after the label. New activity clears the stale label. Runs that wait for
+the grace period do not use the PR operation limit. The action closes eligible
+PRs and clears stale labels before it applies new stale labels.
 
-The action closes associated open PRs before deleting their head branch. This avoids leaving an open PR whose branch no longer exists. If closing any associated PR fails, the branch is not deleted and the next run can retry safely.
+Use a label reserved for this action. Do not apply it by hand or share it with
+another workflow. The label starts the 14-day grace period.
+
+The action checks the source branch after closing the PR. It keeps branches
+that changed, belong to a fork, are exempt, or still serve as the source or
+target of an open PR. It also keeps the default branch and branches that GitHub
+protects from deletion. If a branch stays behind, it can qualify for normal
+branch cleanup later.
+
+When stale PR cleanup is enabled, normal branch cleanup skips branches with
+open PRs. It cannot bypass the PR grace period. When stale PR cleanup is off,
+`close-open-prs-before-branch-delete` can close associated open PRs before
+deleting a stale branch.
 
 # Why not using (your favorite action) instead?
 

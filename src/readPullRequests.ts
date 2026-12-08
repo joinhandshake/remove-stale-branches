@@ -1,6 +1,33 @@
 import type { Octokit } from "@octokit/core";
 import type { PullRequest, Repo } from "./types";
 
+const PULL_REQUEST_FIELDS = `
+  number
+  state
+  updatedAt
+  baseRefName
+  headRefName
+  headRefOid
+  isCrossRepository
+  isInMergeQueue
+  labels(first: 100) {
+    totalCount
+    nodes {
+      name
+    }
+  }
+  timelineItems(last: 100, itemTypes: [LABELED_EVENT]) {
+    nodes {
+      ... on LabeledEvent {
+        createdAt
+        label {
+          name
+        }
+      }
+    }
+  }
+`;
+
 const GRAPHQL_QUERY = `query ($repo: String!, $owner: String!, $after: String) {
   repository(name: $repo, owner: $owner) {
     pullRequests(
@@ -10,25 +37,7 @@ const GRAPHQL_QUERY = `query ($repo: String!, $owner: String!, $after: String) {
       orderBy: { field: UPDATED_AT, direction: ASC },
     ) {
       nodes {
-        number
-        updatedAt
-        baseRefName
-        labels(first: 100) {
-          totalCount
-          nodes {
-            name
-          }
-        }
-        timelineItems(last: 100, itemTypes: [LABELED_EVENT]) {
-          nodes {
-            ... on LabeledEvent {
-              createdAt
-              label {
-                name
-              }
-            }
-          }
-        }
+        ${PULL_REQUEST_FIELDS}
       }
       pageInfo {
         hasNextPage
@@ -38,10 +47,23 @@ const GRAPHQL_QUERY = `query ($repo: String!, $owner: String!, $after: String) {
   }
 }`;
 
+const GRAPHQL_SINGLE_PULL_REQUEST = `query ($repo: String!, $owner: String!, $number: Int!) {
+  repository(name: $repo, owner: $owner) {
+    pullRequest(number: $number) {
+      ${PULL_REQUEST_FIELDS}
+    }
+  }
+}`;
+
 type PullRequestNode = {
   number: number;
+  state: "OPEN" | "CLOSED" | "MERGED";
   updatedAt: string;
   baseRefName: string;
+  headRefName: string;
+  headRefOid: string;
+  isCrossRepository: boolean;
+  isInMergeQueue: boolean;
   labels: {
     totalCount: number;
     nodes: Array<{
@@ -91,27 +113,13 @@ export async function* readOpenPullRequests(
     const { nodes, pageInfo } = pullRequests;
 
     for (const pullRequest of nodes) {
-      const labels = pullRequest.labels.nodes.map(({ name }) => name);
-      const hasStaleLabel =
-        labels.includes(staleLabel) ||
-        (pullRequest.labels.totalCount > labels.length &&
-          (await hasPullRequestLabel(
-            octokit,
-            headers,
-            repo,
-            pullRequest.number,
-            staleLabel,
-          )));
-      yield {
-        number: pullRequest.number,
-        updatedAt: Date.parse(pullRequest.updatedAt),
-        baseRefName: pullRequest.baseRefName,
-        hasStaleLabel,
-        staleLabelAppliedAt: findLatestLabelEvent(
-          pullRequest.timelineItems.nodes,
-          staleLabel,
-        ),
-      };
+      yield await toPullRequest(
+        octokit,
+        headers,
+        repo,
+        pullRequest,
+        staleLabel,
+      );
     }
 
     if (!pageInfo.hasNextPage) {
@@ -119,6 +127,56 @@ export async function* readOpenPullRequests(
     }
     after = pageInfo.endCursor;
   }
+}
+
+export async function readOpenPullRequest(
+  octokit: Octokit,
+  headers: Record<string, string>,
+  repo: Repo,
+  number: number,
+  staleLabel: string,
+): Promise<PullRequest | null> {
+  const { repository } = await octokit.graphql<{
+    repository: { pullRequest: PullRequestNode | null };
+  }>(GRAPHQL_SINGLE_PULL_REQUEST, { ...repo, number, headers });
+  const pullRequest = repository.pullRequest;
+  return pullRequest?.state === "OPEN"
+    ? toPullRequest(octokit, headers, repo, pullRequest, staleLabel)
+    : null;
+}
+
+async function toPullRequest(
+  octokit: Octokit,
+  headers: Record<string, string>,
+  repo: Repo,
+  pullRequest: PullRequestNode,
+  staleLabel: string,
+): Promise<PullRequest> {
+  const labels = pullRequest.labels.nodes.map(({ name }) => name);
+  const hasStaleLabel =
+    labels.includes(staleLabel) ||
+    (pullRequest.labels.totalCount > labels.length &&
+      (await hasPullRequestLabel(
+        octokit,
+        headers,
+        repo,
+        pullRequest.number,
+        staleLabel,
+      )));
+  return {
+    number: pullRequest.number,
+    updatedAt: Date.parse(pullRequest.updatedAt),
+    baseRefName: pullRequest.baseRefName,
+    hasStaleLabel,
+    staleLabelAppliedAt: findLatestLabelEvent(
+      pullRequest.timelineItems.nodes,
+      staleLabel,
+    ),
+    headBranch: pullRequest.isCrossRepository
+      ? null
+      : { name: pullRequest.headRefName, oid: pullRequest.headRefOid },
+    isInMergeQueue: pullRequest.isInMergeQueue,
+  };
 }
 
 async function hasPullRequestLabel(

@@ -9,8 +9,13 @@ test("reads the stale label beyond the first 100 labels", async () => {
           nodes: [
             {
               number: 42,
+              state: "OPEN",
               updatedAt: "2026-01-01T00:00:00Z",
               baseRefName: "release/legacy",
+              headRefName: "feature",
+              headRefOid: "sha-1",
+              isCrossRepository: true,
+              isInMergeQueue: false,
               labels: {
                 totalCount: 101,
                 nodes: Array.from({ length: 100 }, (_, index) => ({
@@ -38,6 +43,10 @@ test("reads the stale label beyond the first 100 labels", async () => {
   }
 
   expect(pullRequests).toEqual([
-    expect.objectContaining({ number: 42, hasStaleLabel: true }),
+    expect.objectContaining({
+      number: 42,
+      hasStaleLabel: true,
+      headBranch: null,
+    }),
   ]);
 });

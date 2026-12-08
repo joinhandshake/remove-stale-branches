@@ -1,15 +1,17 @@
 import type { Octokit } from "@octokit/core";
 import { subDays } from "date-fns/subDays";
-import { readBranches } from "./readBranches";
-import { readOpenPullRequests } from "./readPullRequests";
+import { getDeletableBranchRepositoryId, readBranches } from "./readBranches";
+import { readOpenPullRequest, readOpenPullRequests } from "./readPullRequests";
 import { removeStaleBranches } from "./removeStaleBranches";
-import type { Branch, Params } from "./types";
+import type { Branch, Params, PullRequest } from "./types";
 
 jest.mock("./readBranches", () => ({
+  getDeletableBranchRepositoryId: jest.fn(),
   readBranches: jest.fn(),
 }));
 
 jest.mock("./readPullRequests", () => ({
+  readOpenPullRequest: jest.fn(),
   readOpenPullRequests: jest.fn(),
 }));
 
@@ -19,6 +21,15 @@ const mockedReadBranches = readBranches as jest.MockedFunction<
 const mockedReadOpenPullRequests = readOpenPullRequests as jest.MockedFunction<
   typeof readOpenPullRequests
 >;
+const mockedReadOpenPullRequest = jest.mocked(readOpenPullRequest);
+const mockedGetDeletableBranchRepositoryId = jest.mocked(
+  getDeletableBranchRepositoryId,
+);
+
+const prDefaults = {
+  headBranch: null,
+  isInMergeQueue: false,
+};
 
 function staleBranch(branchName: string, commitId: string): Branch {
   return {
@@ -68,6 +79,17 @@ describe("removeStaleBranches", () => {
   beforeEach(() => {
     jest.resetAllMocks();
     mockedReadOpenPullRequests.mockImplementation(async function* () {});
+    mockedReadOpenPullRequest.mockImplementation(async (...args) => {
+      for await (const pr of readOpenPullRequests(
+        args[0],
+        args[1],
+        args[2],
+        args[4],
+      )) {
+        if (pr.number === args[3]) return pr;
+      }
+      return null;
+    });
   });
 
   test("does not count already-marked stale branches toward operations-per-run", async () => {
@@ -324,6 +346,7 @@ describe("removeStaleBranches", () => {
     mockedReadBranches.mockImplementation(async function* () {});
     mockedReadOpenPullRequests.mockImplementation(async function* () {
       yield {
+        ...prDefaults,
         number: 42,
         updatedAt: Date.now() - 120 * 24 * 60 * 60 * 1000,
         baseRefName: "release/legacy",
@@ -361,11 +384,12 @@ describe("removeStaleBranches", () => {
     });
     mockedReadOpenPullRequests.mockImplementation(async function* () {
       for (const [number, inactiveDays] of [
-        [42, 46],
+        [42, 45],
         [43, 44],
         [44, 76],
       ]) {
         yield {
+          ...prDefaults,
           number,
           updatedAt: subDays(now, inactiveDays).getTime(),
           baseRefName: "main",
@@ -419,22 +443,17 @@ describe("removeStaleBranches", () => {
     expect(mockedReadOpenPullRequests).not.toHaveBeenCalled();
   });
 
-  test.each([
-    { daysBeforePullRequestStale: undefined, shouldClose: true },
-    { daysBeforePullRequestStale: 75, shouldClose: false },
-  ])("checks labeled PRs against their own cutoff ($daysBeforePullRequestStale)", async ({
-    daysBeforePullRequestStale,
-    shouldClose,
-  }) => {
+  test("clears a label when it cannot verify when it was applied", async () => {
     const now = new Date();
     mockedReadBranches.mockImplementation(async function* () {});
     mockedReadOpenPullRequests.mockImplementation(async function* () {
       yield {
+        ...prDefaults,
         number: 42,
-        updatedAt: subDays(now, 46).getTime(),
+        updatedAt: subDays(now, 60).getTime(),
         baseRefName: "main",
         hasStaleLabel: true,
-        staleLabelAppliedAt: subDays(now, 60).getTime(),
+        staleLabelAppliedAt: null,
       };
     });
 
@@ -442,27 +461,20 @@ describe("removeStaleBranches", () => {
     await removeStaleBranches({ request } as unknown as Octokit, {
       ...params(),
       closeStalePullRequests: true,
-      daysBeforePullRequestStale,
     });
 
     expect(request).toHaveBeenCalledTimes(1);
-    if (shouldClose) {
-      expect(request).toHaveBeenCalledWith(
-        "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
-        expect.objectContaining({ pull_number: 42, state: "closed" }),
-      );
-    } else {
-      expect(request).toHaveBeenCalledWith(
-        "DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}",
-        expect.objectContaining({ issue_number: 42, name: "stale" }),
-      );
-    }
+    expect(request).toHaveBeenCalledWith(
+      "DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}",
+      expect.objectContaining({ issue_number: 42, name: "stale" }),
+    );
   });
 
   test("does not close a PR that reappears after it was labelled in this run", async () => {
     mockedReadBranches.mockImplementation(async function* () {});
     mockedReadOpenPullRequests.mockImplementation(async function* () {
       yield {
+        ...prDefaults,
         number: 42,
         updatedAt: Date.now() - 120 * 24 * 60 * 60 * 1000,
         baseRefName: "main",
@@ -470,6 +482,7 @@ describe("removeStaleBranches", () => {
         staleLabelAppliedAt: null,
       };
       yield {
+        ...prDefaults,
         number: 42,
         updatedAt: Date.now(),
         baseRefName: "main",
@@ -477,6 +490,7 @@ describe("removeStaleBranches", () => {
         staleLabelAppliedAt: Date.now(),
       };
       yield {
+        ...prDefaults,
         number: 43,
         updatedAt: Date.now() - 120 * 24 * 60 * 60 * 1000,
         baseRefName: "main",
@@ -512,11 +526,12 @@ describe("removeStaleBranches", () => {
     mockedReadBranches.mockImplementation(async function* () {});
     mockedReadOpenPullRequests.mockImplementation(async function* () {
       yield {
+        ...prDefaults,
         number: 42,
         updatedAt: Date.now() - 120 * 24 * 60 * 60 * 1000,
         baseRefName: "release/legacy",
         hasStaleLabel: true,
-        staleLabelAppliedAt: null,
+        staleLabelAppliedAt: subDays(new Date(), 60).getTime(),
       };
     });
 
@@ -537,11 +552,12 @@ describe("removeStaleBranches", () => {
     mockedReadBranches.mockImplementation(async function* () {});
     mockedReadOpenPullRequests.mockImplementation(async function* () {
       yield {
+        ...prDefaults,
         number: 42,
         updatedAt: Date.now(),
         baseRefName: "release/legacy",
         hasStaleLabel: true,
-        staleLabelAppliedAt: null,
+        staleLabelAppliedAt: subDays(new Date(), 15).getTime(),
       };
     });
 
@@ -558,15 +574,19 @@ describe("removeStaleBranches", () => {
     );
   });
 
-  test("closes a labelled PR when adding the label was its last update", async () => {
+  test.each([
+    0, 13, 14,
+  ])("enforces the 14-day grace period (%i days since labeling)", async (days) => {
+    const labelTime = Date.now() - days * 24 * 60 * 60 * 1000;
     mockedReadBranches.mockImplementation(async function* () {});
     mockedReadOpenPullRequests.mockImplementation(async function* () {
       yield {
+        ...prDefaults,
         number: 42,
-        updatedAt: Date.now(),
+        updatedAt: labelTime,
         baseRefName: "release/legacy",
         hasStaleLabel: true,
-        staleLabelAppliedAt: Date.now(),
+        staleLabelAppliedAt: labelTime,
       };
     });
 
@@ -577,16 +597,385 @@ describe("removeStaleBranches", () => {
       closeStalePullRequests: true,
     });
 
+    if (days === 14) {
+      expect(request).toHaveBeenCalledWith(
+        "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
+        expect.objectContaining({ pull_number: 42, state: "closed" }),
+      );
+    } else {
+      expect(request).not.toHaveBeenCalled();
+    }
+  });
+
+  test("does not let the branch sweep bypass the PR grace period", async () => {
+    mockedReadBranches.mockImplementation(async function* () {
+      yield {
+        ...staleBranch("feature", "sha-1"),
+        openPullRequestNumbers: [42],
+      };
+    });
+    const labelTime = subDays(new Date(), 1).getTime();
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      yield {
+        ...prDefaults,
+        number: 42,
+        updatedAt: labelTime,
+        baseRefName: "main",
+        hasStaleLabel: true,
+        staleLabelAppliedAt: labelTime,
+      };
+    });
+    const request = jest.fn();
+    await removeStaleBranches({ request } as unknown as Octokit, {
+      ...params(),
+      daysBeforeBranchDelete: 0,
+      closeOpenPrsBeforeBranchDelete: true,
+      closeStalePullRequests: true,
+    });
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  test("waiting for the grace period does not use the PR limit", async () => {
+    const labelTime = subDays(new Date(), 1).getTime();
+    const oldActivity = subDays(new Date(), 90).getTime();
+    mockedReadBranches.mockImplementation(async function* () {});
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      yield {
+        ...prDefaults,
+        number: 42,
+        updatedAt: labelTime,
+        baseRefName: "main",
+        hasStaleLabel: true,
+        staleLabelAppliedAt: labelTime,
+      };
+      yield {
+        ...prDefaults,
+        number: 43,
+        updatedAt: oldActivity,
+        baseRefName: "main",
+        hasStaleLabel: false,
+        staleLabelAppliedAt: null,
+      };
+    });
+    const request = jest.fn(async () => ({ data: {} }));
+    await removeStaleBranches({ request } as unknown as Octokit, {
+      ...params(),
+      closeStalePullRequests: true,
+      pullRequestOperationsPerRun: 1,
+    });
+    expect(request).toHaveBeenCalledTimes(1);
     expect(request).toHaveBeenCalledWith(
+      "POST /repos/{owner}/{repo}/issues/{issue_number}/labels",
+      expect.objectContaining({ issue_number: 43 }),
+    );
+  });
+
+  test.each([
+    { scenario: "safe branch", head: "feature/one", safe: true, deleted: true },
+    {
+      scenario: "unsafe branch",
+      head: "feature/one",
+      safe: false,
+      deleted: false,
+    },
+    { scenario: "exempt branch", head: "main", safe: true, deleted: false },
+    { scenario: "fork", head: null, safe: true, deleted: false },
+  ])("closes before checking deletion: $scenario", async ({
+    head,
+    safe,
+    deleted,
+  }) => {
+    const labelTime = subDays(new Date(), 15).getTime();
+    const request = jest.fn(async (_route: string, _parameters: unknown) => ({
+      data: {},
+    }));
+    mockedReadBranches.mockImplementation(async function* () {});
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      yield {
+        ...prDefaults,
+        number: 42,
+        updatedAt: labelTime + 2000,
+        baseRefName: "main",
+        hasStaleLabel: true,
+        staleLabelAppliedAt: labelTime,
+        headBranch: head === null ? null : { name: head, oid: "sha-1" },
+      };
+    });
+    const graphql = jest.fn(async () => ({}));
+    mockedGetDeletableBranchRepositoryId.mockImplementation(async () => {
+      expect(request.mock.calls.map(([route]) => route)).toEqual([
+        "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
+      ]);
+      return safe ? "repo-id" : null;
+    });
+    await removeStaleBranches({ request, graphql } as unknown as Octokit, {
+      ...params(),
+      closeStalePullRequests: true,
+    });
+    expect(request).toHaveBeenNthCalledWith(
+      1,
       "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
       expect.objectContaining({ pull_number: 42, state: "closed" }),
     );
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(graphql).toHaveBeenCalledTimes(deleted ? 1 : 0);
+    if (deleted)
+      expect(graphql).toHaveBeenCalledWith(
+        expect.stringContaining("updateRefs"),
+        expect.objectContaining({
+          input: {
+            repositoryId: "repo-id",
+            refUpdates: [
+              {
+                name: "refs/heads/feature/one",
+                beforeOid: "sha-1",
+                afterOid: "0000000000000000000000000000000000000000",
+              },
+            ],
+          },
+        }),
+      );
+    if (head === null || head === "main") {
+      expect(mockedGetDeletableBranchRepositoryId).not.toHaveBeenCalled();
+    }
+  });
+
+  test("starts the full grace period at the later timestamp", async () => {
+    const now = new Date();
+    jest.useFakeTimers({ now });
+    try {
+      const labelTime = now.getTime() - 14 * 24 * 60 * 60 * 1000;
+      mockedReadBranches.mockImplementation(async function* () {});
+      mockedReadOpenPullRequests.mockImplementation(async function* () {
+        yield {
+          ...prDefaults,
+          number: 42,
+          updatedAt: labelTime + 2000,
+          baseRefName: "main",
+          hasStaleLabel: true,
+          staleLabelAppliedAt: labelTime,
+        };
+      });
+      const request = jest.fn();
+      await removeStaleBranches({ request } as unknown as Octokit, {
+        ...params(),
+        closeStalePullRequests: true,
+      });
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("does not close a PR if activity resumes after the scan", async () => {
+    const labelTime = subDays(new Date(), 15).getTime();
+    const pr: PullRequest = {
+      ...prDefaults,
+      number: 42,
+      updatedAt: labelTime,
+      baseRefName: "main",
+      hasStaleLabel: true,
+      staleLabelAppliedAt: labelTime,
+    };
+    mockedReadBranches.mockImplementation(async function* () {});
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      yield pr;
+    });
+    mockedReadOpenPullRequest.mockResolvedValue({
+      ...pr,
+      updatedAt: Date.now(),
+    });
+    const request = jest.fn();
+    await removeStaleBranches({ request } as unknown as Octokit, {
+      ...params(),
+      closeStalePullRequests: true,
+    });
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    { mode: "in the merge queue", isInMergeQueue: true, isDryRun: false },
+    { mode: "in dry run", isInMergeQueue: false, isDryRun: true },
+  ])("does not close an expired PR $mode", async ({
+    isInMergeQueue,
+    isDryRun,
+  }) => {
+    const labelTime = subDays(new Date(), 15).getTime();
+    mockedReadBranches.mockImplementation(async function* () {});
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      yield {
+        ...prDefaults,
+        number: 42,
+        updatedAt: labelTime,
+        baseRefName: "main",
+        hasStaleLabel: true,
+        staleLabelAppliedAt: labelTime,
+        isInMergeQueue,
+      };
+    });
+    const request = jest.fn();
+    await removeStaleBranches({ request } as unknown as Octokit, {
+      ...params(),
+      isDryRun,
+      closeStalePullRequests: true,
+    });
+    expect(mockedReadOpenPullRequest).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    { firstCloseSkipped: false, closedPullRequest: 42 },
+    { firstCloseSkipped: true, closedPullRequest: 43 },
+  ])("closes an expired PR before marking an older PR stale (first close skipped: $firstCloseSkipped)", async ({
+    firstCloseSkipped,
+    closedPullRequest,
+  }) => {
+    const labelTime = subDays(new Date(), 15).getTime();
+    mockedReadBranches.mockImplementation(async function* () {});
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      yield {
+        ...prDefaults,
+        number: 41,
+        updatedAt: subDays(new Date(), 80).getTime(),
+        baseRefName: "main",
+        hasStaleLabel: false,
+        staleLabelAppliedAt: null,
+      };
+      for (const number of [42, 43]) {
+        yield {
+          ...prDefaults,
+          number,
+          updatedAt: labelTime,
+          baseRefName: "main",
+          hasStaleLabel: true,
+          staleLabelAppliedAt: labelTime,
+        };
+      }
+    });
+    if (firstCloseSkipped)
+      mockedReadOpenPullRequest.mockResolvedValueOnce(null);
+    const request = jest.fn(async () => ({ data: {} }));
+    await removeStaleBranches({ request } as unknown as Octokit, {
+      ...params(),
+      closeStalePullRequests: true,
+      pullRequestOperationsPerRun: 1,
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith(
+      "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
+      expect.objectContaining({ pull_number: closedPullRequest }),
+    );
+    expect(mockedReadOpenPullRequest).toHaveBeenCalledTimes(
+      firstCloseSkipped ? 2 : 1,
+    );
+  });
+
+  test("does not count a skipped label change toward the PR limit", async () => {
+    mockedReadBranches.mockImplementation(async function* () {});
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      for (const number of [42, 43]) {
+        yield {
+          ...prDefaults,
+          number,
+          updatedAt: subDays(new Date(), 80).getTime(),
+          baseRefName: "main",
+          hasStaleLabel: false,
+          staleLabelAppliedAt: null,
+        };
+      }
+    });
+    mockedReadOpenPullRequest.mockResolvedValueOnce(null);
+    const request = jest.fn(async () => ({ data: {} }));
+    await removeStaleBranches({ request } as unknown as Octokit, {
+      ...params(),
+      closeStalePullRequests: true,
+      pullRequestOperationsPerRun: 1,
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith(
+      "POST /repos/{owner}/{repo}/issues/{issue_number}/labels",
+      expect.objectContaining({ issue_number: 43 }),
+    );
+  });
+
+  test("continues closing PRs when a branch changes during deletion", async () => {
+    const labelTime = subDays(new Date(), 15).getTime();
+    mockedReadBranches.mockImplementation(async function* () {});
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      for (const number of [41, 42]) {
+        yield {
+          ...prDefaults,
+          number,
+          updatedAt: labelTime,
+          baseRefName: "main",
+          hasStaleLabel: true,
+          staleLabelAppliedAt: labelTime,
+          headBranch: number === 41 ? { name: "feature", oid: "sha-1" } : null,
+        };
+      }
+    });
+    mockedGetDeletableBranchRepositoryId
+      .mockResolvedValueOnce("repo-id")
+      .mockResolvedValueOnce(null);
+    const request = jest.fn(async () => ({ data: {} }));
+    const graphql = jest.fn(async () => {
+      throw new Error("Reference no longer points to the expected commit");
+    });
+    await removeStaleBranches({ request, graphql } as unknown as Octokit, {
+      ...params(),
+      closeStalePullRequests: true,
+      pullRequestOperationsPerRun: 2,
+    });
+    expect(graphql).toHaveBeenCalledTimes(1);
+    expect(mockedGetDeletableBranchRepositoryId).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenNthCalledWith(
+      2,
+      "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
+      expect.objectContaining({ pull_number: 42 }),
+    );
+  });
+
+  test.each([
+    { status: 429 },
+    { name: "GraphqlResponseError", headers: { "retry-after": "0" } },
+  ])("checks branch safety again after a secondary rate limit (%j)", async (errorFields) => {
+    const labelTime = subDays(new Date(), 15).getTime();
+    mockedReadBranches.mockImplementation(async function* () {});
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      yield {
+        ...prDefaults,
+        number: 42,
+        updatedAt: labelTime,
+        baseRefName: "main",
+        hasStaleLabel: true,
+        staleLabelAppliedAt: labelTime,
+        headBranch: { name: "feature", oid: "sha-1" },
+      };
+    });
+    mockedGetDeletableBranchRepositoryId
+      .mockResolvedValueOnce("repo-id")
+      .mockResolvedValueOnce(null);
+    const request = jest.fn(async () => ({ data: {} }));
+    const graphql = jest.fn(async () => {
+      throw Object.assign(new Error("secondary rate limit"), errorFields);
+    });
+    await removeStaleBranches({ request, graphql } as unknown as Octokit, {
+      ...params(),
+      closeStalePullRequests: true,
+      secondaryRateLimitRetries: 1,
+      secondaryRateLimitRetryMs: 0,
+    });
+    expect(mockedGetDeletableBranchRepositoryId).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(graphql).toHaveBeenCalledTimes(1);
   });
 
   test("does not mutate pull requests when their operations limit is zero", async () => {
     mockedReadBranches.mockImplementation(async function* () {});
     mockedReadOpenPullRequests.mockImplementation(async function* () {
       yield {
+        ...prDefaults,
         number: 42,
         updatedAt: Date.now() - 120 * 24 * 60 * 60 * 1000,
         baseRefName: "release/legacy",

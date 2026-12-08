@@ -152,7 +152,7 @@ type Ref = {
   };
   prefix: string;
   refUpdateRule: unknown | null;
-  target: GitOject;
+  target: GitOject | null;
 };
 
 type RefEdge = {
@@ -165,6 +165,99 @@ type RefConnection = Page<Ref, RefEdge>;
 type Repository = {
   refs: RefConnection;
 };
+
+const BRANCH_DELETE_CHECK = `query (
+  $repo: String!, $owner: String!, $ref: String!, $name: String!,
+  $organization: String!, $checkOrganization: Boolean!
+) {
+  repository(name: $repo, owner: $owner) {
+    id
+    defaultBranchRef { name }
+    pullRequests(first: 1, states: OPEN, baseRefName: $name) { totalCount }
+    ref(qualifiedName: $ref) {
+      refUpdateRule { allowsDeletions }
+      rules(first: 100) {
+        nodes { type }
+        pageInfo { hasNextPage }
+      }
+      associatedPullRequests(first: 1, states: OPEN) { totalCount }
+      target {
+        oid
+        ... on Commit {
+          author {
+            user {
+              login
+              organization(login: $organization) @include(if: $checkOrganization) { id }
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
+
+export async function getDeletableBranchRepositoryId(
+  octokit: Octokit,
+  headers: Record<string, string>,
+  repo: Repo,
+  branch: { name: string; oid: string },
+  options: {
+    exemptProtectedBranches: boolean;
+    ignoreUnknownAuthors: boolean;
+    protectedAuthorsRegex: RegExp | null;
+    protectedOrganizationName?: string;
+  },
+): Promise<string | null> {
+  const { repository } = await octokit.graphql<{
+    repository: {
+      id: string;
+      defaultBranchRef: { name: string } | null;
+      pullRequests: { totalCount: number };
+      ref: {
+        refUpdateRule: { allowsDeletions: boolean } | null;
+        rules: {
+          nodes: ({ type: string } | null)[] | null;
+          pageInfo: { hasNextPage: boolean };
+        } | null;
+        associatedPullRequests: { totalCount: number };
+        target: { oid: string; author?: { user: User | null } | null } | null;
+      } | null;
+    };
+  }>(BRANCH_DELETE_CHECK, {
+    ...repo,
+    headers,
+    name: branch.name,
+    ref: `refs/heads/${branch.name}`,
+    organization: options.protectedOrganizationName ?? "",
+    checkOrganization: Boolean(options.protectedOrganizationName),
+  });
+  const { defaultBranchRef, pullRequests, ref } = repository;
+  if (
+    !defaultBranchRef ||
+    defaultBranchRef.name === branch.name ||
+    !ref ||
+    ref.target?.oid !== branch.oid ||
+    pullRequests.totalCount !== 0 ||
+    ref.associatedPullRequests.totalCount !== 0 ||
+    (ref.refUpdateRule &&
+      (options.exemptProtectedBranches ||
+        !ref.refUpdateRule.allowsDeletions)) ||
+    !ref.rules?.nodes ||
+    ref.rules.pageInfo.hasNextPage ||
+    ref.rules.nodes.some(
+      (rule) =>
+        !rule || rule.type === "DELETION" || rule.type === "LOCK_BRANCH",
+    )
+  ) {
+    return null;
+  }
+  const author = ref.target.author?.user;
+  return (author?.login || options.ignoreUnknownAuthors) &&
+    !author?.organization &&
+    !(author?.login && options.protectedAuthorsRegex?.test(author.login))
+    ? repository.id
+    : null;
+}
 
 export async function* readBranches(
   octokit: Octokit,
@@ -200,8 +293,9 @@ export async function* readBranches(
       const ref = edges[i];
       const { name, prefix, refUpdateRule, associatedPullRequests } = ref.node;
 
-      const { oid, authoredDate, author } = ref.node.target as GitOject &
-        Commit;
+      const target = ref.node.target as (GitOject & Commit) | null;
+      if (!target) continue;
+      const { oid, authoredDate, author } = target;
 
       let branchAuthor: Branch["author"] = null;
       if (author) {

@@ -114,13 +114,34 @@ export class TaggedCommitComments {
     });
   }
 
-  async deleteBranch(branch: Branch) {
+  async deleteBranch(branch: Pick<Branch, "prefix" | "branchName">) {
     const ref = branch.prefix.replace(/^refs\//, "") + branch.branchName;
     return this.octokit.request("DELETE /repos/{owner}/{repo}/git/refs/{ref}", {
       headers: this.headers,
       ...this.repo,
       ref,
     });
+  }
+
+  async deleteBranchAtCommit(repositoryId: string, name: string, oid: string) {
+    return this.octokit.graphql(
+      `mutation ($input: UpdateRefsInput!) {
+        updateRefs(input: $input) { clientMutationId }
+      }`,
+      {
+        headers: this.headers,
+        input: {
+          repositoryId,
+          refUpdates: [
+            {
+              name: `refs/heads/${name}`,
+              beforeOid: oid,
+              afterOid: "0000000000000000000000000000000000000000",
+            },
+          ],
+        },
+      },
+    );
   }
 
   async closePullRequest(pullNumber: number) {
