@@ -30117,6 +30117,15 @@ async function run() {
     const ignoreBranchesWithOpenPRs = core.getBooleanInput("ignore-branches-with-open-prs", { required: false });
     const closeOpenPrsBeforeBranchDelete = core.getBooleanInput("close-open-prs-before-branch-delete", { required: false });
     const closeStalePullRequests = core.getBooleanInput("close-stale-pull-requests", { required: false });
+    const pullRequestStaleDaysInput = closeStalePullRequests
+        ? core.getInput("days-before-pull-request-stale", { required: false })
+        : "";
+    if (pullRequestStaleDaysInput && !/^\d+$/.test(pullRequestStaleDaysInput)) {
+        throw new Error("days-before-pull-request-stale must be a positive integer");
+    }
+    const daysBeforePullRequestStale = pullRequestStaleDaysInput
+        ? Number(pullRequestStaleDaysInput)
+        : undefined;
     const stalePullRequestLabel = core.getInput("stale-pull-request-label", {
         required: false,
     });
@@ -30142,6 +30151,7 @@ async function run() {
         ignoreBranchesWithOpenPRs,
         closeOpenPrsBeforeBranchDelete,
         closeStalePullRequests,
+        daysBeforePullRequestStale,
         stalePullRequestLabel,
         pullRequestOperationsPerRun,
     });
@@ -30560,9 +30570,10 @@ function skip(reason) {
     };
 }
 const STALE_LABEL_UPDATE_GRACE_MS = 60_000;
+const DEFAULT_DAYS_BEFORE_PULL_REQUEST_STALE = 45;
 function planPullRequestAction(pullRequest, staleCutoff) {
     if (!pullRequest.hasStaleLabel) {
-        return pullRequest.updatedAt >= staleCutoff ? "skip" : "mark stale";
+        return pullRequest.updatedAt < staleCutoff ? "mark stale" : "skip";
     }
     if (pullRequest.updatedAt < staleCutoff ||
         (pullRequest.staleLabelAppliedAt !== null &&
@@ -30573,9 +30584,6 @@ function planPullRequestAction(pullRequest, staleCutoff) {
     return "clear stale";
 }
 async function processStalePullRequests(octokit, headers, repo, staleCutoff, commitComments, params) {
-    if (!params.closeStalePullRequests) {
-        return;
-    }
     if (params.pullRequestOperationsPerRun === 0) {
         console.log("Skipping stale pull request processing: operations limit is 0");
         return;
@@ -30705,6 +30713,17 @@ async function removeStaleBranches(octokit, params) {
     const now = new Date();
     const staleCutoff = (0, subDays_1.subDays)(now, params.daysBeforeBranchStale).getTime();
     const removeCutoff = (0, subDays_1.subDays)(now, params.daysBeforeBranchDelete).getTime();
+    let pullRequestStaleCutoff;
+    if (params.closeStalePullRequests) {
+        const days = params.daysBeforePullRequestStale ??
+            DEFAULT_DAYS_BEFORE_PULL_REQUEST_STALE;
+        pullRequestStaleCutoff = (0, subDays_1.subDays)(now, days).getTime();
+        if (!Number.isSafeInteger(days) ||
+            days < 1 ||
+            !Number.isFinite(pullRequestStaleCutoff)) {
+            throw new Error("days-before-pull-request-stale must be a positive integer within the supported date range");
+        }
+    }
     const authorsRegex = params.protectedAuthorsRegex
         ? new RegExp(params.protectedAuthorsRegex)
         : null;
@@ -30737,6 +30756,9 @@ async function removeStaleBranches(octokit, params) {
         return;
     }
     logActionRunConfiguration(params, staleCutoff, removeCutoff);
+    if (pullRequestStaleCutoff !== undefined) {
+        console.log(`Open pull requests updated before ${(0, formatISO_1.formatISO)(pullRequestStaleCutoff)} will be marked stale`);
+    }
     const icons = {
         remove: "❌",
         "mark stale": "⚰️",
@@ -30762,7 +30784,9 @@ async function removeStaleBranches(octokit, params) {
             break;
         }
     }
-    await processStalePullRequests(octokit, headers, repo, staleCutoff, commitComments, params);
+    if (pullRequestStaleCutoff !== undefined) {
+        await processStalePullRequests(octokit, headers, repo, pullRequestStaleCutoff, commitComments, params);
+    }
     const actionSummary = [
         `${summary.scanned} scanned`,
         `${icons.skip} ${summary.skip} skipped`,

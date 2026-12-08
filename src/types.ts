@@ -48,6 +48,7 @@ export type Params = {
   ignoreBranchesWithOpenPRs: boolean;
   closeOpenPrsBeforeBranchDelete: boolean;
   closeStalePullRequests: boolean;
+  daysBeforePullRequestStale?: number;
   stalePullRequestLabel: string;
   pullRequestOperationsPerRun: number;
 };

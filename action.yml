@@ -141,6 +141,12 @@ inputs:
       and pull-requests: write permission.
     default: "false"
     required: false
+  days-before-pull-request-stale:
+    description: >
+      Positive whole number of days without activity before an open pull
+      request is stale. Applies when close-stale-pull-requests is enabled.
+    default: "45"
+    required: false
   stale-pull-request-label:
     description: "Existing label used to mark an inactive PR before closing it."
     default: "stale"

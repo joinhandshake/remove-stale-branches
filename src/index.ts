@@ -96,6 +96,17 @@ async function run(): Promise<void> {
     "close-stale-pull-requests",
     { required: false },
   );
+  const pullRequestStaleDaysInput = closeStalePullRequests
+    ? core.getInput("days-before-pull-request-stale", { required: false })
+    : "";
+  if (pullRequestStaleDaysInput && !/^\d+$/.test(pullRequestStaleDaysInput)) {
+    throw new Error(
+      "days-before-pull-request-stale must be a positive integer",
+    );
+  }
+  const daysBeforePullRequestStale = pullRequestStaleDaysInput
+    ? Number(pullRequestStaleDaysInput)
+    : undefined;
   const stalePullRequestLabel = core.getInput("stale-pull-request-label", {
     required: false,
   });
@@ -124,6 +135,7 @@ async function run(): Promise<void> {
     ignoreBranchesWithOpenPRs,
     closeOpenPrsBeforeBranchDelete,
     closeStalePullRequests,
+    daysBeforePullRequestStale,
     stalePullRequestLabel,
     pullRequestOperationsPerRun,
   });
