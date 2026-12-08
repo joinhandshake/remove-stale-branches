@@ -30117,6 +30117,15 @@ async function run() {
     const ignoreBranchesWithOpenPRs = core.getBooleanInput("ignore-branches-with-open-prs", { required: false });
     const closeOpenPrsBeforeBranchDelete = core.getBooleanInput("close-open-prs-before-branch-delete", { required: false });
     const closeStalePullRequests = core.getBooleanInput("close-stale-pull-requests", { required: false });
+    const pullRequestStaleDaysInput = core.getInput("days-before-pull-request-stale", { required: false });
+    const daysBeforePullRequestStale = pullRequestStaleDaysInput
+        ? Number(pullRequestStaleDaysInput)
+        : undefined;
+    if (daysBeforePullRequestStale !== undefined &&
+        (!Number.isSafeInteger(daysBeforePullRequestStale) ||
+            daysBeforePullRequestStale < 0)) {
+        throw new Error("days-before-pull-request-stale must be a non-negative integer");
+    }
     const stalePullRequestLabel = core.getInput("stale-pull-request-label", {
         required: false,
     });
@@ -30142,6 +30151,7 @@ async function run() {
         ignoreBranchesWithOpenPRs,
         closeOpenPrsBeforeBranchDelete,
         closeStalePullRequests,
+        daysBeforePullRequestStale,
         stalePullRequestLabel,
         pullRequestOperationsPerRun,
     });
@@ -30560,6 +30570,7 @@ function skip(reason) {
     };
 }
 const STALE_LABEL_UPDATE_GRACE_MS = 60_000;
+const DEFAULT_DAYS_BEFORE_PULL_REQUEST_STALE = 45;
 function planPullRequestAction(pullRequest, staleCutoff) {
     if (!pullRequest.hasStaleLabel) {
         return pullRequest.updatedAt >= staleCutoff ? "skip" : "mark stale";
@@ -30762,7 +30773,8 @@ async function removeStaleBranches(octokit, params) {
             break;
         }
     }
-    await processStalePullRequests(octokit, headers, repo, staleCutoff, commitComments, params);
+    await processStalePullRequests(octokit, headers, repo, (0, subDays_1.subDays)(now, params.daysBeforePullRequestStale ??
+        DEFAULT_DAYS_BEFORE_PULL_REQUEST_STALE).getTime(), commitComments, params);
     const actionSummary = [
         `${summary.scanned} scanned`,
         `${icons.skip} ${summary.skip} skipped`,

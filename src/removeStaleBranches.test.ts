@@ -1,4 +1,5 @@
 import type { Octokit } from "@octokit/core";
+import { subDays } from "date-fns/subDays";
 import { readBranches } from "./readBranches";
 import { readOpenPullRequests } from "./readPullRequests";
 import { removeStaleBranches } from "./removeStaleBranches";
@@ -341,6 +342,60 @@ describe("removeStaleBranches", () => {
     expect(request).toHaveBeenCalledWith(
       "POST /repos/{owner}/{repo}/issues/{issue_number}/labels",
       expect.objectContaining({ issue_number: 42, labels: ["stale"] }),
+    );
+  });
+
+  test.each([
+    { daysBeforePullRequestStale: undefined, staleNumbers: [42] },
+    { daysBeforePullRequestStale: 75, staleNumbers: [] },
+  ])("uses a separate PR threshold ($daysBeforePullRequestStale)", async ({
+    daysBeforePullRequestStale,
+    staleNumbers,
+  }) => {
+    const now = new Date();
+    mockedReadBranches.mockImplementation(async function* () {
+      yield {
+        ...staleBranch("feature", "sha-1"),
+        date: subDays(now, 46).getTime(),
+      };
+    });
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      for (const [number, inactiveDays] of [
+        [42, 46],
+        [43, 44],
+      ]) {
+        yield {
+          number,
+          updatedAt: subDays(now, inactiveDays).getTime(),
+          baseRefName: "main",
+          hasStaleLabel: false,
+          staleLabelAppliedAt: null,
+        };
+      }
+    });
+
+    const request = jest.fn(
+      async (_route: string, _options: { issue_number?: number }) => ({
+        data: [],
+      }),
+    );
+    await removeStaleBranches({ request } as unknown as Octokit, {
+      ...params(),
+      closeStalePullRequests: true,
+      daysBeforePullRequestStale,
+      pullRequestOperationsPerRun: 2,
+    });
+
+    expect(
+      request.mock.calls.map(([route, options]) => [
+        route,
+        options.issue_number,
+      ]),
+    ).toEqual(
+      staleNumbers.map((number) => [
+        "POST /repos/{owner}/{repo}/issues/{issue_number}/labels",
+        number,
+      ]),
     );
   });
 

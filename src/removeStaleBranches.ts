@@ -216,6 +216,7 @@ type Comment = { created_at: string; id: number };
 type PullRequestPlan = "skip" | "mark stale" | "clear stale" | "close";
 
 const STALE_LABEL_UPDATE_GRACE_MS = 60_000;
+const DEFAULT_DAYS_BEFORE_PULL_REQUEST_STALE = 45;
 
 function planPullRequestAction(
   pullRequest: PullRequest,
@@ -543,7 +544,11 @@ export async function removeStaleBranches(
     octokit,
     headers,
     repo,
-    staleCutoff,
+    subDays(
+      now,
+      params.daysBeforePullRequestStale ??
+        DEFAULT_DAYS_BEFORE_PULL_REQUEST_STALE,
+    ).getTime(),
     commitComments,
     params,
   );
