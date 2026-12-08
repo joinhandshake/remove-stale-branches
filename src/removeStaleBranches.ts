@@ -223,7 +223,7 @@ function planPullRequestAction(
   staleCutoff: number,
 ): PullRequestPlan {
   if (!pullRequest.hasStaleLabel) {
-    return pullRequest.updatedAt >= staleCutoff ? "skip" : "mark stale";
+    return pullRequest.updatedAt < staleCutoff ? "mark stale" : "skip";
   }
 
   if (
@@ -246,9 +246,6 @@ async function processStalePullRequests(
   commitComments: TaggedCommitComments,
   params: Params,
 ): Promise<void> {
-  if (!params.closeStalePullRequests) {
-    return;
-  }
   if (params.pullRequestOperationsPerRun === 0) {
     console.log(
       "Skipping stale pull request processing: operations limit is 0",
@@ -463,6 +460,22 @@ export async function removeStaleBranches(
   const now = new Date();
   const staleCutoff = subDays(now, params.daysBeforeBranchStale).getTime();
   const removeCutoff = subDays(now, params.daysBeforeBranchDelete).getTime();
+  let pullRequestStaleCutoff: number | undefined;
+  if (params.closeStalePullRequests) {
+    const days =
+      params.daysBeforePullRequestStale ??
+      DEFAULT_DAYS_BEFORE_PULL_REQUEST_STALE;
+    pullRequestStaleCutoff = subDays(now, days).getTime();
+    if (
+      !Number.isSafeInteger(days) ||
+      days < 1 ||
+      !Number.isFinite(pullRequestStaleCutoff)
+    ) {
+      throw new Error(
+        "days-before-pull-request-stale must be a positive integer within the supported date range",
+      );
+    }
+  }
   const authorsRegex = params.protectedAuthorsRegex
     ? new RegExp(params.protectedAuthorsRegex)
     : null;
@@ -500,6 +513,11 @@ export async function removeStaleBranches(
   }
 
   logActionRunConfiguration(params, staleCutoff, removeCutoff);
+  if (pullRequestStaleCutoff !== undefined) {
+    console.log(
+      `Open pull requests updated before ${formatISO(pullRequestStaleCutoff)} will be marked stale`,
+    );
+  }
 
   const icons: Record<Plan["action"], string> = {
     remove: "❌",
@@ -540,18 +558,16 @@ export async function removeStaleBranches(
     }
   }
 
-  await processStalePullRequests(
-    octokit,
-    headers,
-    repo,
-    subDays(
-      now,
-      params.daysBeforePullRequestStale ??
-        DEFAULT_DAYS_BEFORE_PULL_REQUEST_STALE,
-    ).getTime(),
-    commitComments,
-    params,
-  );
+  if (pullRequestStaleCutoff !== undefined) {
+    await processStalePullRequests(
+      octokit,
+      headers,
+      repo,
+      pullRequestStaleCutoff,
+      commitComments,
+      params,
+    );
+  }
 
   const actionSummary = [
     `${summary.scanned} scanned`,

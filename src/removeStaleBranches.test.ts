@@ -346,8 +346,8 @@ describe("removeStaleBranches", () => {
   });
 
   test.each([
-    { daysBeforePullRequestStale: undefined, staleNumbers: [42] },
-    { daysBeforePullRequestStale: 75, staleNumbers: [] },
+    { daysBeforePullRequestStale: undefined, staleNumbers: [42, 44] },
+    { daysBeforePullRequestStale: 75, staleNumbers: [44] },
   ])("uses a separate PR threshold ($daysBeforePullRequestStale)", async ({
     daysBeforePullRequestStale,
     staleNumbers,
@@ -356,13 +356,14 @@ describe("removeStaleBranches", () => {
     mockedReadBranches.mockImplementation(async function* () {
       yield {
         ...staleBranch("feature", "sha-1"),
-        date: subDays(now, 46).getTime(),
+        date: subDays(now, 76).getTime(),
       };
     });
     mockedReadOpenPullRequests.mockImplementation(async function* () {
       for (const [number, inactiveDays] of [
         [42, 46],
         [43, 44],
+        [44, 76],
       ]) {
         yield {
           number,
@@ -397,6 +398,65 @@ describe("removeStaleBranches", () => {
         number,
       ]),
     );
+  });
+
+  test.each([
+    0,
+    -1,
+    1.5,
+    Number.NaN,
+    100_000_000_000,
+  ])("rejects an invalid PR threshold (%s) before scanning branches", async (daysBeforePullRequestStale) => {
+    await expect(
+      removeStaleBranches({} as Octokit, {
+        ...params(),
+        closeStalePullRequests: true,
+        daysBeforePullRequestStale,
+      }),
+    ).rejects.toThrow("days-before-pull-request-stale");
+
+    expect(mockedReadBranches).not.toHaveBeenCalled();
+    expect(mockedReadOpenPullRequests).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    { daysBeforePullRequestStale: undefined, shouldClose: true },
+    { daysBeforePullRequestStale: 75, shouldClose: false },
+  ])("checks labeled PRs against their own cutoff ($daysBeforePullRequestStale)", async ({
+    daysBeforePullRequestStale,
+    shouldClose,
+  }) => {
+    const now = new Date();
+    mockedReadBranches.mockImplementation(async function* () {});
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      yield {
+        number: 42,
+        updatedAt: subDays(now, 46).getTime(),
+        baseRefName: "main",
+        hasStaleLabel: true,
+        staleLabelAppliedAt: subDays(now, 60).getTime(),
+      };
+    });
+
+    const request = jest.fn(async () => ({ data: {} }));
+    await removeStaleBranches({ request } as unknown as Octokit, {
+      ...params(),
+      closeStalePullRequests: true,
+      daysBeforePullRequestStale,
+    });
+
+    expect(request).toHaveBeenCalledTimes(1);
+    if (shouldClose) {
+      expect(request).toHaveBeenCalledWith(
+        "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
+        expect.objectContaining({ pull_number: 42, state: "closed" }),
+      );
+    } else {
+      expect(request).toHaveBeenCalledWith(
+        "DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}",
+        expect.objectContaining({ issue_number: 42, name: "stale" }),
+      );
+    }
   });
 
   test("does not close a PR that reappears after it was labelled in this run", async () => {
