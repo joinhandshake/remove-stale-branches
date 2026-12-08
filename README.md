@@ -126,12 +126,16 @@ Pull request read access is needed to understand if a branch is still attached t
 When `close-open-prs-before-branch-delete` is enabled, change
 `pull-requests: read` to `pull-requests: write`.
 
-When `close-stale-pull-requests` is enabled, change `pull-requests: read` to
-`pull-requests: write` and add `issues: write`. This mode inspects every open
+When `close-stale-pull-requests` is enabled, grant `contents: write`,
+`pull-requests: write`, and `issues: write`. This mode inspects every open
 PR, regardless of its base branch. The action labels PRs after 45 days of
 inactivity by default. It closes them on the first eligible run at least 14
 days after the label. New activity clears the stale label. Runs that wait for
-the grace period do not use the PR operation limit.
+the grace period do not use the PR operation limit. The action closes eligible
+PRs and clears stale labels before it applies new stale labels.
+
+Use a label reserved for this action. Do not apply it by hand or share it with
+another workflow. The label starts the 14-day grace period.
 
 The action checks the source branch after closing the PR. It keeps branches
 that changed, belong to a fork, are exempt, or still serve as the source or

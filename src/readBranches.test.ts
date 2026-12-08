@@ -1,5 +1,5 @@
 import type { Octokit } from "@octokit/core";
-import { canDeleteBranch as checkBranch } from "./readBranches";
+import { getDeletableBranchRepositoryId } from "./readBranches";
 
 const branch = { name: "feature/one", oid: "sha-1" };
 const ref = {
@@ -9,6 +9,7 @@ const ref = {
   target: { oid: branch.oid, author: { user: { login: "octocat" } } },
 };
 const repository = {
+  id: "repo-id",
   defaultBranchRef: { name: "main" },
   pullRequests: { totalCount: 0 },
   ref,
@@ -22,6 +23,32 @@ test.each([
     canDelete: false,
   },
   { scenario: "missing", data: { ...repository, ref: null }, canDelete: false },
+  {
+    scenario: "missing target",
+    data: { ...repository, ref: { ...ref, target: null } },
+    canDelete: false,
+  },
+  {
+    scenario: "missing rules",
+    data: { ...repository, ref: { ...ref, rules: null } },
+    canDelete: false,
+  },
+  {
+    scenario: "missing rules list",
+    data: {
+      ...repository,
+      ref: { ...ref, rules: { ...ref.rules, nodes: null } },
+    },
+    canDelete: false,
+  },
+  {
+    scenario: "missing rule in list",
+    data: {
+      ...repository,
+      ref: { ...ref, rules: { ...ref.rules, nodes: [null] } },
+    },
+    canDelete: false,
+  },
   {
     scenario: "open PR target",
     data: { ...repository, pullRequests: { totalCount: 1 } },
@@ -59,13 +86,40 @@ test.each([
     },
     canDelete: false,
   },
+  {
+    scenario: "lock ruleset",
+    data: {
+      ...repository,
+      ref: {
+        ...ref,
+        rules: { ...ref.rules, nodes: [{ type: "LOCK_BRANCH" }] },
+      },
+    },
+    canDelete: false,
+  },
+  {
+    scenario: "rules not fully checked",
+    data: {
+      ...repository,
+      ref: { ...ref, rules: { ...ref.rules, pageInfo: { hasNextPage: true } } },
+    },
+    canDelete: false,
+  },
+  {
+    scenario: "unknown author",
+    data: {
+      ...repository,
+      ref: { ...ref, target: { oid: branch.oid, author: { user: null } } },
+    },
+    canDelete: false,
+  },
 ])("checks whether a branch can be deleted ($scenario)", async ({
   data,
   canDelete,
 }) => {
   const graphql = jest.fn(async () => ({ repository: data }));
   await expect(
-    checkBranch(
+    getDeletableBranchRepositoryId(
       { graphql } as unknown as Octokit,
       {},
       { owner: "github", repo: "octocat" },
@@ -76,7 +130,7 @@ test.each([
         protectedAuthorsRegex: null,
       },
     ),
-  ).resolves.toBe(canDelete);
+  ).resolves.toBe(canDelete ? repository.id : null);
   expect(graphql).toHaveBeenCalledWith(
     expect.any(String),
     expect.objectContaining({

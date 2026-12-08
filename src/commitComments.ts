@@ -123,6 +123,27 @@ export class TaggedCommitComments {
     });
   }
 
+  async deleteBranchAtCommit(repositoryId: string, name: string, oid: string) {
+    return this.octokit.graphql(
+      `mutation ($input: UpdateRefsInput!) {
+        updateRefs(input: $input) { clientMutationId }
+      }`,
+      {
+        headers: this.headers,
+        input: {
+          repositoryId,
+          refUpdates: [
+            {
+              name: `refs/heads/${name}`,
+              beforeOid: oid,
+              afterOid: "0000000000000000000000000000000000000000",
+            },
+          ],
+        },
+      },
+    );
+  }
+
   async closePullRequest(pullNumber: number) {
     return this.octokit.request(
       "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",

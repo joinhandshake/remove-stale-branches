@@ -152,7 +152,7 @@ type Ref = {
   };
   prefix: string;
   refUpdateRule: unknown | null;
-  target: GitOject;
+  target: GitOject | null;
 };
 
 type RefEdge = {
@@ -171,6 +171,7 @@ const BRANCH_DELETE_CHECK = `query (
   $organization: String!, $checkOrganization: Boolean!
 ) {
   repository(name: $repo, owner: $owner) {
+    id
     defaultBranchRef { name }
     pullRequests(first: 1, states: OPEN, baseRefName: $name) { totalCount }
     ref(qualifiedName: $ref) {
@@ -195,7 +196,7 @@ const BRANCH_DELETE_CHECK = `query (
   }
 }`;
 
-export async function canDeleteBranch(
+export async function getDeletableBranchRepositoryId(
   octokit: Octokit,
   headers: Record<string, string>,
   repo: Repo,
@@ -206,19 +207,20 @@ export async function canDeleteBranch(
     protectedAuthorsRegex: RegExp | null;
     protectedOrganizationName?: string;
   },
-): Promise<boolean> {
+): Promise<string | null> {
   const { repository } = await octokit.graphql<{
     repository: {
+      id: string;
       defaultBranchRef: { name: string } | null;
       pullRequests: { totalCount: number };
       ref: {
         refUpdateRule: { allowsDeletions: boolean } | null;
         rules: {
-          nodes: { type: string }[];
+          nodes: ({ type: string } | null)[] | null;
           pageInfo: { hasNextPage: boolean };
-        };
+        } | null;
         associatedPullRequests: { totalCount: number };
-        target: { oid: string; author?: { user: User | null } | null };
+        target: { oid: string; author?: { user: User | null } | null } | null;
       } | null;
     };
   }>(BRANCH_DELETE_CHECK, {
@@ -234,25 +236,27 @@ export async function canDeleteBranch(
     !defaultBranchRef ||
     defaultBranchRef.name === branch.name ||
     !ref ||
-    ref.target.oid !== branch.oid ||
+    ref.target?.oid !== branch.oid ||
     pullRequests.totalCount !== 0 ||
     ref.associatedPullRequests.totalCount !== 0 ||
     (ref.refUpdateRule &&
       (options.exemptProtectedBranches ||
         !ref.refUpdateRule.allowsDeletions)) ||
+    !ref.rules?.nodes ||
     ref.rules.pageInfo.hasNextPage ||
     ref.rules.nodes.some(
-      ({ type }) => type === "DELETION" || type === "LOCK_BRANCH",
+      (rule) =>
+        !rule || rule.type === "DELETION" || rule.type === "LOCK_BRANCH",
     )
   ) {
-    return false;
+    return null;
   }
   const author = ref.target.author?.user;
-  return (
-    Boolean(author?.login || options.ignoreUnknownAuthors) &&
+  return (author?.login || options.ignoreUnknownAuthors) &&
     !author?.organization &&
     !(author?.login && options.protectedAuthorsRegex?.test(author.login))
-  );
+    ? repository.id
+    : null;
 }
 
 export async function* readBranches(
@@ -289,8 +293,9 @@ export async function* readBranches(
       const ref = edges[i];
       const { name, prefix, refUpdateRule, associatedPullRequests } = ref.node;
 
-      const { oid, authoredDate, author } = ref.node.target as GitOject &
-        Commit;
+      const target = ref.node.target as (GitOject & Commit) | null;
+      if (!target) continue;
+      const { oid, authoredDate, author } = target;
 
       let branchAuthor: Branch["author"] = null;
       if (author) {

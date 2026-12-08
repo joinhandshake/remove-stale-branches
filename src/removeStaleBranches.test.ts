@@ -1,12 +1,12 @@
 import type { Octokit } from "@octokit/core";
 import { subDays } from "date-fns/subDays";
-import { canDeleteBranch, readBranches } from "./readBranches";
+import { getDeletableBranchRepositoryId, readBranches } from "./readBranches";
 import { readOpenPullRequest, readOpenPullRequests } from "./readPullRequests";
 import { removeStaleBranches } from "./removeStaleBranches";
 import type { Branch, Params, PullRequest } from "./types";
 
 jest.mock("./readBranches", () => ({
-  canDeleteBranch: jest.fn(),
+  getDeletableBranchRepositoryId: jest.fn(),
   readBranches: jest.fn(),
 }));
 
@@ -22,7 +22,9 @@ const mockedReadOpenPullRequests = readOpenPullRequests as jest.MockedFunction<
   typeof readOpenPullRequests
 >;
 const mockedReadOpenPullRequest = jest.mocked(readOpenPullRequest);
-const mockedCanDeleteBranch = jest.mocked(canDeleteBranch);
+const mockedGetDeletableBranchRepositoryId = jest.mocked(
+  getDeletableBranchRepositoryId,
+);
 
 const prDefaults = {
   headBranch: null,
@@ -692,20 +694,21 @@ describe("removeStaleBranches", () => {
       yield {
         ...prDefaults,
         number: 42,
-        updatedAt: labelTime + 1000,
+        updatedAt: labelTime + 2000,
         baseRefName: "main",
         hasStaleLabel: true,
         staleLabelAppliedAt: labelTime,
         headBranch: head === null ? null : { name: head, oid: "sha-1" },
       };
     });
-    mockedCanDeleteBranch.mockImplementation(async () => {
+    const graphql = jest.fn(async () => ({}));
+    mockedGetDeletableBranchRepositoryId.mockImplementation(async () => {
       expect(request.mock.calls.map(([route]) => route)).toEqual([
         "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
       ]);
-      return safe;
+      return safe ? "repo-id" : null;
     });
-    await removeStaleBranches({ request } as unknown as Octokit, {
+    await removeStaleBranches({ request, graphql } as unknown as Octokit, {
       ...params(),
       closeStalePullRequests: true,
     });
@@ -714,17 +717,53 @@ describe("removeStaleBranches", () => {
       "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
       expect.objectContaining({ pull_number: 42, state: "closed" }),
     );
-    if (deleted) {
-      expect(request).toHaveBeenNthCalledWith(
-        2,
-        "DELETE /repos/{owner}/{repo}/git/refs/{ref}",
-        expect.objectContaining({ ref: "heads/feature/one" }),
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(graphql).toHaveBeenCalledTimes(deleted ? 1 : 0);
+    if (deleted)
+      expect(graphql).toHaveBeenCalledWith(
+        expect.stringContaining("updateRefs"),
+        expect.objectContaining({
+          input: {
+            repositoryId: "repo-id",
+            refUpdates: [
+              {
+                name: "refs/heads/feature/one",
+                beforeOid: "sha-1",
+                afterOid: "0000000000000000000000000000000000000000",
+              },
+            ],
+          },
+        }),
       );
-    } else {
-      expect(request).toHaveBeenCalledTimes(1);
-    }
     if (head === null || head === "main") {
-      expect(mockedCanDeleteBranch).not.toHaveBeenCalled();
+      expect(mockedGetDeletableBranchRepositoryId).not.toHaveBeenCalled();
+    }
+  });
+
+  test("starts the full grace period at the later timestamp", async () => {
+    const now = new Date();
+    jest.useFakeTimers({ now });
+    try {
+      const labelTime = now.getTime() - 14 * 24 * 60 * 60 * 1000;
+      mockedReadBranches.mockImplementation(async function* () {});
+      mockedReadOpenPullRequests.mockImplementation(async function* () {
+        yield {
+          ...prDefaults,
+          number: 42,
+          updatedAt: labelTime + 2000,
+          baseRefName: "main",
+          hasStaleLabel: true,
+          staleLabelAppliedAt: labelTime,
+        };
+      });
+      const request = jest.fn();
+      await removeStaleBranches({ request } as unknown as Octokit, {
+        ...params(),
+        closeStalePullRequests: true,
+      });
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
     }
   });
 
@@ -754,7 +793,112 @@ describe("removeStaleBranches", () => {
     expect(request).not.toHaveBeenCalled();
   });
 
-  test("checks branch safety again before retrying a rate-limited deletion", async () => {
+  test.each([
+    { mode: "in the merge queue", isInMergeQueue: true, isDryRun: false },
+    { mode: "in dry run", isInMergeQueue: false, isDryRun: true },
+  ])("does not close an expired PR $mode", async ({
+    isInMergeQueue,
+    isDryRun,
+  }) => {
+    const labelTime = subDays(new Date(), 15).getTime();
+    mockedReadBranches.mockImplementation(async function* () {});
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      yield {
+        ...prDefaults,
+        number: 42,
+        updatedAt: labelTime,
+        baseRefName: "main",
+        hasStaleLabel: true,
+        staleLabelAppliedAt: labelTime,
+        isInMergeQueue,
+      };
+    });
+    const request = jest.fn();
+    await removeStaleBranches({ request } as unknown as Octokit, {
+      ...params(),
+      isDryRun,
+      closeStalePullRequests: true,
+    });
+    expect(mockedReadOpenPullRequest).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  test("closes an expired PR before marking an older PR stale", async () => {
+    const labelTime = subDays(new Date(), 15).getTime();
+    mockedReadBranches.mockImplementation(async function* () {});
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      yield {
+        ...prDefaults,
+        number: 41,
+        updatedAt: subDays(new Date(), 80).getTime(),
+        baseRefName: "main",
+        hasStaleLabel: false,
+        staleLabelAppliedAt: null,
+      };
+      yield {
+        ...prDefaults,
+        number: 42,
+        updatedAt: labelTime,
+        baseRefName: "main",
+        hasStaleLabel: true,
+        staleLabelAppliedAt: labelTime,
+      };
+    });
+    const request = jest.fn(async () => ({ data: {} }));
+    await removeStaleBranches({ request } as unknown as Octokit, {
+      ...params(),
+      closeStalePullRequests: true,
+      pullRequestOperationsPerRun: 1,
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith(
+      "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
+      expect.objectContaining({ pull_number: 42 }),
+    );
+  });
+
+  test("continues closing PRs when a branch changes during deletion", async () => {
+    const labelTime = subDays(new Date(), 15).getTime();
+    mockedReadBranches.mockImplementation(async function* () {});
+    mockedReadOpenPullRequests.mockImplementation(async function* () {
+      for (const number of [41, 42]) {
+        yield {
+          ...prDefaults,
+          number,
+          updatedAt: labelTime,
+          baseRefName: "main",
+          hasStaleLabel: true,
+          staleLabelAppliedAt: labelTime,
+          headBranch: number === 41 ? { name: "feature", oid: "sha-1" } : null,
+        };
+      }
+    });
+    mockedGetDeletableBranchRepositoryId
+      .mockResolvedValueOnce("repo-id")
+      .mockResolvedValueOnce(null);
+    const request = jest.fn(async () => ({ data: {} }));
+    const graphql = jest.fn(async () => {
+      throw new Error("Reference no longer points to the expected commit");
+    });
+    await removeStaleBranches({ request, graphql } as unknown as Octokit, {
+      ...params(),
+      closeStalePullRequests: true,
+      pullRequestOperationsPerRun: 2,
+    });
+    expect(graphql).toHaveBeenCalledTimes(1);
+    expect(mockedGetDeletableBranchRepositoryId).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenNthCalledWith(
+      2,
+      "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
+      expect.objectContaining({ pull_number: 42 }),
+    );
+  });
+
+  test.each([
+    { status: 429 },
+    { name: "GraphqlResponseError", headers: { "retry-after": "0" } },
+  ])("checks branch safety again after a secondary rate limit (%j)", async (errorFields) => {
     const labelTime = subDays(new Date(), 15).getTime();
     mockedReadBranches.mockImplementation(async function* () {});
     mockedReadOpenPullRequests.mockImplementation(async function* () {
@@ -768,26 +912,22 @@ describe("removeStaleBranches", () => {
         headBranch: { name: "feature", oid: "sha-1" },
       };
     });
-    mockedCanDeleteBranch
-      .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce(false);
-    const request = jest.fn(async (route: string) => {
-      if (route.startsWith("DELETE")) {
-        throw Object.assign(new Error("secondary rate limit"), { status: 429 });
-      }
-      return { data: {} };
+    mockedGetDeletableBranchRepositoryId
+      .mockResolvedValueOnce("repo-id")
+      .mockResolvedValueOnce(null);
+    const request = jest.fn(async () => ({ data: {} }));
+    const graphql = jest.fn(async () => {
+      throw Object.assign(new Error("secondary rate limit"), errorFields);
     });
-    await removeStaleBranches({ request } as unknown as Octokit, {
+    await removeStaleBranches({ request, graphql } as unknown as Octokit, {
       ...params(),
       closeStalePullRequests: true,
       secondaryRateLimitRetries: 1,
       secondaryRateLimitRetryMs: 0,
     });
-    expect(mockedCanDeleteBranch).toHaveBeenCalledTimes(2);
-    expect(request.mock.calls.map(([route]) => route)).toEqual([
-      "PATCH /repos/{owner}/{repo}/pulls/{pull_number}",
-      "DELETE /repos/{owner}/{repo}/git/refs/{ref}",
-    ]);
+    expect(mockedGetDeletableBranchRepositoryId).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(graphql).toHaveBeenCalledTimes(1);
   });
 
   test("does not mutate pull requests when their operations limit is zero", async () => {

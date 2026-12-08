@@ -4,7 +4,7 @@ import { addDays } from "date-fns";
 import { formatISO } from "date-fns/formatISO";
 import { subDays } from "date-fns/subDays";
 import { TaggedCommitComments } from "./commitComments";
-import { canDeleteBranch, readBranches } from "./readBranches";
+import { getDeletableBranchRepositoryId, readBranches } from "./readBranches";
 import { readOpenPullRequest, readOpenPullRequests } from "./readPullRequests";
 import type { Branch, Params, PullRequest } from "./types";
 
@@ -18,8 +18,10 @@ type BranchFilters = {
 };
 
 type GitHubRequestError = {
+  name?: string;
   status?: number;
   message?: string;
+  headers?: Record<string, string | number | undefined>;
   response?: {
     headers?: Record<string, string | number | undefined>;
   };
@@ -33,14 +35,17 @@ function isSecondaryRateLimitError(error: unknown): boolean {
   const requestError = error as GitHubRequestError;
   const message = requestError.message?.toLowerCase() ?? "";
   return (
-    (requestError.status === 403 || requestError.status === 429) &&
+    (requestError.status === 403 ||
+      requestError.status === 429 ||
+      requestError.name === "GraphqlResponseError") &&
     message.includes("secondary rate limit")
   );
 }
 
 function getRetryAfterMs(error: unknown): number | null {
   const requestError = error as GitHubRequestError;
-  const retryAfterHeader = requestError.response?.headers?.["retry-after"];
+  const headers = requestError.response?.headers ?? requestError.headers;
+  const retryAfterHeader = headers?.["retry-after"];
   if (retryAfterHeader === undefined) {
     return null;
   }
@@ -64,19 +69,20 @@ async function waitAfterWriteOperation(params: Params): Promise<void> {
   await sleep(params.operationDelayMs);
 }
 
+const SKIP_WRITE = Symbol("skip write");
+
 async function runWriteOperation<T>(
   params: Params,
-  operation: () => Promise<T>,
-  canWrite?: () => Promise<boolean>,
+  operation: () => Promise<T | typeof SKIP_WRITE>,
 ): Promise<T | undefined> {
   let retries = 0;
 
   while (true) {
-    if (canWrite && !(await canWrite())) {
-      return;
-    }
     try {
       const result = await operation();
+      if (result === SKIP_WRITE) {
+        return;
+      }
       await waitAfterWriteOperation(params);
       return result;
     } catch (error) {
@@ -103,7 +109,7 @@ async function processBranch(
   branch: Branch,
   commitComments: TaggedCommitComments,
   params: Params,
-  canRemove?: () => Promise<boolean>,
+  getDeletableRepositoryId?: () => Promise<string | null>,
 ): Promise<boolean> {
   console.log(
     `-> branch was last updated by ${
@@ -174,7 +180,9 @@ async function processBranch(
     console.log("-> removing branch");
     if (params.isDryRun) {
       console.log("-> (doing nothing because of dry run flag)");
-      return !canRemove || (await canRemove());
+      return (
+        !getDeletableRepositoryId || Boolean(await getDeletableRepositoryId())
+      );
     }
 
     if (params.closeOpenPrsBeforeBranchDelete) {
@@ -185,11 +193,16 @@ async function processBranch(
       }
     }
 
-    const deleted = await runWriteOperation(
-      params,
-      () => commitComments.deleteBranch(branch),
-      canRemove,
-    );
+    const deleted = getDeletableRepositoryId
+      ? await deleteCheckedBranch(
+          params,
+          commitComments,
+          { name: branch.branchName, oid: branch.commitId },
+          getDeletableRepositoryId,
+        )
+      : await runWriteOperation(params, () =>
+          commitComments.deleteBranch(branch),
+        );
     if (!deleted) {
       console.log(
         "-> keeping branch because it changed or is not safe to delete",
@@ -205,6 +218,35 @@ async function processBranch(
     return true;
   }
   return false;
+}
+
+async function deleteCheckedBranch(
+  params: Params,
+  commitComments: TaggedCommitComments,
+  branch: { name: string; oid: string },
+  getRepositoryId: () => Promise<string | null>,
+): Promise<boolean> {
+  const deleted = await runWriteOperation(params, async () => {
+    const repositoryId = await getRepositoryId();
+    if (!repositoryId) return SKIP_WRITE;
+    try {
+      return await commitComments.deleteBranchAtCommit(
+        repositoryId,
+        branch.name,
+        branch.oid,
+      );
+    } catch (error) {
+      // GitHub does not document an error code for a failed ref precondition.
+      if (
+        !isSecondaryRateLimitError(error) &&
+        (await getRepositoryId()) === null
+      ) {
+        return SKIP_WRITE;
+      }
+      throw error;
+    }
+  });
+  return deleted !== undefined;
 }
 
 type Plan =
@@ -235,7 +277,8 @@ type PullRequestPlan = "skip" | "mark stale" | "clear stale" | "close";
 
 const DEFAULT_DAYS_BEFORE_PULL_REQUEST_STALE = 45;
 const PULL_REQUEST_CLOSE_DELAY_MS = 14 * 24 * 60 * 60 * 1000;
-const STALE_LABEL_TIMESTAMP_TOLERANCE_MS = 1000;
+// GitHub can record the label event before it records the PR update.
+const STALE_LABEL_TIMESTAMP_TOLERANCE_MS = 5000;
 
 function planPullRequestAction(
   pullRequest: PullRequest,
@@ -263,6 +306,35 @@ function planPullRequestAction(
     : "skip";
 }
 
+async function planPullRequestWrites(
+  pullRequests: AsyncIterable<PullRequest>,
+  staleCutoff: number,
+  closeCutoff: number,
+  limit: number,
+) {
+  type Write = {
+    pullRequest: PullRequest;
+    plan: Exclude<PullRequestPlan, "skip">;
+  };
+  const closes: Write[] = [];
+  const clears: Write[] = [];
+  const marks: Write[] = [];
+  const seen = new Set<number>();
+  for await (const pullRequest of pullRequests) {
+    if (seen.has(pullRequest.number)) continue;
+    seen.add(pullRequest.number);
+    const plan = planPullRequestAction(pullRequest, staleCutoff, closeCutoff);
+    if (plan === "close" && closes.length < limit) {
+      closes.push({ pullRequest, plan });
+    } else if (plan === "clear stale" && clears.length < limit) {
+      clears.push({ pullRequest, plan });
+    } else if (plan === "mark stale" && marks.length < limit) {
+      marks.push({ pullRequest, plan });
+    }
+  }
+  return [...closes, ...clears, ...marks];
+}
+
 async function processStalePullRequests(
   octokit: Octokit,
   headers: Record<string, string>,
@@ -281,23 +353,13 @@ async function processStalePullRequests(
   }
 
   let mutatedPullRequests = 0;
-  const seenPullRequests = new Set<number>();
-  for await (const pullRequest of readOpenPullRequests(
-    octokit,
-    headers,
-    repo,
-    params.stalePullRequestLabel,
-  )) {
-    if (seenPullRequests.has(pullRequest.number)) {
-      continue;
-    }
-    seenPullRequests.add(pullRequest.number);
-
-    const plan = planPullRequestAction(pullRequest, staleCutoff, closeCutoff);
-    if (plan === "skip") {
-      continue;
-    }
-
+  const writes = await planPullRequestWrites(
+    readOpenPullRequests(octokit, headers, repo, params.stalePullRequestLabel),
+    staleCutoff,
+    closeCutoff,
+    params.pullRequestOperationsPerRun,
+  );
+  for (const { pullRequest, plan } of writes) {
     const action =
       plan === "close"
         ? "closing"
@@ -310,26 +372,25 @@ async function processStalePullRequests(
     if (!params.isDryRun) {
       if (plan === "close") {
         const headBranch = pullRequest.headBranch;
-        const closed = await runWriteOperation(
-          params,
-          () => commitComments.closePullRequest(pullRequest.number),
-          async () => {
-            const current = await readOpenPullRequest(
-              octokit,
-              headers,
-              repo,
-              pullRequest.number,
-              params.stalePullRequestLabel,
-            );
-            return (
-              current !== null &&
-              planPullRequestAction(current, staleCutoff, closeCutoff) ===
-                "close" &&
-              current.headBranch?.name === headBranch?.name &&
-              current.headBranch?.oid === headBranch?.oid
-            );
-          },
-        );
+        const closed = await runWriteOperation(params, async () => {
+          const current = await readOpenPullRequest(
+            octokit,
+            headers,
+            repo,
+            pullRequest.number,
+            params.stalePullRequestLabel,
+          );
+          if (
+            !current ||
+            planPullRequestAction(current, staleCutoff, closeCutoff) !==
+              "close" ||
+            current.headBranch?.name !== headBranch?.name ||
+            current.headBranch?.oid !== headBranch?.oid
+          ) {
+            return SKIP_WRITE;
+          }
+          return commitComments.closePullRequest(pullRequest.number);
+        });
         if (!closed) {
           console.log(
             "-> skipping closure because the PR changed during cleanup",
@@ -342,34 +403,59 @@ async function processStalePullRequests(
             filters.allowedBranchesRegex.test(headBranch.name)) &&
           !filters.deniedBranchesRegex?.test(headBranch.name)
         ) {
-          await runWriteOperation(
+          const deleted = await deleteCheckedBranch(
             params,
+            commitComments,
+            headBranch,
             () =>
-              commitComments.deleteBranch({
-                prefix: "refs/heads/",
-                branchName: headBranch.name,
-              }),
-            () =>
-              canDeleteBranch(octokit, headers, repo, headBranch, {
-                ...params,
-                protectedAuthorsRegex: filters.authorsRegex,
-              }),
+              getDeletableBranchRepositoryId(
+                octokit,
+                headers,
+                repo,
+                headBranch,
+                {
+                  ...params,
+                  protectedAuthorsRegex: filters.authorsRegex,
+                },
+              ),
           );
+          if (!deleted) {
+            console.log(
+              "-> keeping branch because it changed or is not safe to delete",
+            );
+          }
         }
-      } else if (plan === "clear stale") {
-        await runWriteOperation(params, () =>
-          commitComments.removePullRequestLabel(
-            pullRequest.number,
-            params.stalePullRequestLabel,
-          ),
-        );
       } else {
-        await runWriteOperation(params, () =>
-          commitComments.addPullRequestLabel(
+        const changed = await runWriteOperation(params, async () => {
+          const current = await readOpenPullRequest(
+            octokit,
+            headers,
+            repo,
             pullRequest.number,
             params.stalePullRequestLabel,
-          ),
-        );
+          );
+          if (
+            !current ||
+            planPullRequestAction(current, staleCutoff, closeCutoff) !== plan
+          ) {
+            return SKIP_WRITE;
+          }
+          return plan === "clear stale"
+            ? commitComments.removePullRequestLabel(
+                pullRequest.number,
+                params.stalePullRequestLabel,
+              )
+            : commitComments.addPullRequestLabel(
+                pullRequest.number,
+                params.stalePullRequestLabel,
+              );
+        });
+        if (!changed) {
+          console.log(
+            "-> skipping label change because the PR changed during cleanup",
+          );
+          continue;
+        }
       }
     }
 
@@ -615,9 +701,9 @@ export async function removeStaleBranches(
     summary[plan.action]++;
     core.startGroup(`${icons[plan.action]} branch ${branch.branchName}`);
     try {
-      const canRemove = params.closeStalePullRequests
+      const getDeletableRepositoryId = params.closeStalePullRequests
         ? () =>
-            canDeleteBranch(
+            getDeletableBranchRepositoryId(
               octokit,
               headers,
               repo,
@@ -630,7 +716,7 @@ export async function removeStaleBranches(
         branch,
         commitComments,
         params,
-        canRemove,
+        getDeletableRepositoryId,
       );
       if (plan.action === "remove" && !mutated) {
         summary.remove--;
